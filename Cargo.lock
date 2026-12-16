@@ -894,9 +894,9 @@ dependencies = [
 
 [[package]]
 name = "ckb-app-config"
-version = "1.3.0"
+version = "1.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0c8208a1106b62c5c35e8e99bdcbc8e0fc02d220328d7029cca2bd87fa1b2ddc"
+checksum = "bbe1c0a308d223ab7e0472c69a8dfd39c41551a5b867d7b850684a0a74f6e505"
 dependencies = [
  "ckb-build-info",
  "ckb-chain-spec",
@@ -1092,9 +1092,9 @@ dependencies = [
 
 [[package]]
 name = "ckb-jsonrpc-types"
-version = "1.2.0"
+version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b7c621e0ea2746f0b0b8bfd220bae8d73896158986b77e881f38161bfa17c989"
+checksum = "b5b27933c2b7752b54039e7e4d4ca4554f3427b46cc32069373c9988a3fb5536"
 dependencies = [
  "ckb-types",
  "faster-hex",
@@ -1225,9 +1225,9 @@ dependencies = [
 
 [[package]]
 name = "ckb-network"
-version = "1.2.3"
+version = "1.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f9a5682416951b97ada2af327994773728de1e1820ee21b2dd922d56e9d7a56f"
+checksum = "3e41fe7adf27de2352b0cc7256099bf37013e140c33c543e933bba1c1fcaa35e"
 dependencies = [
  "bitflags 2.13.2",
  "bloom-filters",
@@ -1468,9 +1468,9 @@ dependencies = [
 
 [[package]]
 name = "ckb-types"
-version = "1.1.3"
+version = "1.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e05da0ac5d3f7fbd8563b1aaae39d45f1d3f3172686f73bd2a0dffb394b37fce"
+checksum = "cd228e1b3e3f655d4636474e3e181ad594a0334e08082ec7593c67a7602b818e"
 dependencies = [
  "bit-vec",
  "bytes",

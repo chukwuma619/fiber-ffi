@@ -13,7 +13,7 @@ jobs:
     name: fmt, clippy, check, and test
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - uses: dsherret/rust-toolchain-file@v1
       - uses: Swatinem/rust-cache@v2
       - run: diff -u include/fiber_ffi.h demos/android/app/src/main/cpp/include/fiber_ffi.h
