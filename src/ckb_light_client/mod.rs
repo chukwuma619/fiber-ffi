@@ -1,9 +1,8 @@
 pub(crate) mod config;
+mod rpc_router;
+mod rpc_server;
+pub(crate) mod runtime;
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) enum CkbDataMode {
-    #[cfg(not(feature = "disable-ckb-rpc"))]
-    Hybrid { upstream_rpc_url: String },
-    #[cfg(feature = "disable-ckb-rpc")]
-    LightClientOnly,
-}
+pub(crate) use runtime::{
+    CkbPrepareStatus, CkbPrepareStatusReporter, LocalCkbMonitor, LocalCkbNodeHandle,
+};

@@ -1,17 +1,26 @@
-use std::{net::SocketAddr, path::PathBuf, time::Duration};
+use std::{
+    fs::File,
+    io::BufReader,
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
+use ckb_app_config::{NetworkConfig, SupportProtocol};
 use serde::Deserialize;
 use tentacle::multiaddr::Multiaddr;
-
-use super::CkbDataMode;
+use tracing::debug;
 
 pub(crate) const LOCAL_RPC_LISTEN_ADDRESS: &str = "127.0.0.1:0";
 pub(crate) const MAX_OUTBOUND_PEERS: u32 = 8;
+pub(crate) const DEFAULT_REQUIRED_READY_PEERS: usize = 4;
 pub(crate) const HEADER_READY_TIMEOUT: Duration = Duration::from_secs(120);
 pub(crate) const REMOTE_DATA_TIMEOUT: Duration = Duration::from_secs(8);
+pub(crate) const WALLET_BIRTHDAY_FILE: &str = "wallet-birthday.json";
+pub(crate) const LEGACY_HISTORY_START_BLOCK_FILE: &str = "history_start_block";
 
 // Copied from the configuration shipped with the selected ckb-light-client tag:
-// https://github.com/nervosnetwork/ckb-light-client/blob/v0.5.5-rc1/config/mainnet.toml
+// https://github.com/nervosnetwork/ckb-light-client/blob/12e29522ab7e078ada704d4ac04cbc0498009b7b/config/mainnet.toml
 const MAINNET_BOOTNODES: &[&str] = &[
     "/ip4/16.163.82.218/tcp/8114/p2p/QmaZMemLXSsxKUrYNucjEbPxVX3rBKsGhWW2muWtWxUWyh",
     "/ip4/35.79.196.111/tcp/8114/p2p/QmYCRVonLfP18LSoz2WCHaXDorUYxuUMfhtcXK1TuZ1iwF",
@@ -31,7 +40,7 @@ const MAINNET_BOOTNODES: &[&str] = &[
 ];
 
 // Source:
-// https://github.com/nervosnetwork/ckb-light-client/blob/v0.5.5-rc1/config/testnet.toml
+// https://github.com/nervosnetwork/ckb-light-client/blob/12e29522ab7e078ada704d4ac04cbc0498009b7b/config/testnet.toml
 const TESTNET_BOOTNODES: &[&str] = &[
     "/ip4/18.217.146.65/tcp/8111/p2p/QmT6DFfm18wtbJz3y4aPNn3ac86N4d4p4xtfQRRPf73frC",
     "/ip4/18.136.60.221/tcp/8111/p2p/QmTt6HeNakL8Fpmevrhdna7J4NzEMf9pLchf1CXtmtSrwb",
@@ -47,6 +56,8 @@ const TESTNET_BOOTNODES: &[&str] = &[
     "/ip4/13.236.13.195/tcp/8111/p2p/QmfUTZxsse7rFJTJfoUv8bbStoDLETxst5nJEpJozNuAnH",
 ];
 
+const HISTORY_START_BLOCK_ENV: &str = "FIBER_FFI_CKB_HISTORY_START_BLOCK";
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum LocalChain {
     Mainnet,
@@ -56,33 +67,66 @@ pub(crate) enum LocalChain {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct LocalLightClientConfig {
-    pub(crate) mode: CkbDataMode,
     pub(crate) chain: LocalChain,
     pub(crate) store_path: PathBuf,
     pub(crate) network_path: PathBuf,
     pub(crate) history_start_block: u64,
+    pub(crate) history_start_block_is_explicit: bool,
+    pub(crate) wallet_birthday_path: PathBuf,
+    pub(crate) legacy_history_start_block_path: PathBuf,
+    pub(crate) trust_pinned_cell_deps: bool,
+    pub(crate) peer_funding_liveness_rpc_url: Option<String>,
+    pub(crate) startup_min_peers: usize,
+    pub(crate) max_outbound_peers: u32,
+    pub(crate) startup_script_lag_tolerance: u64,
+    pub(crate) operational_lag_tolerance: u64,
     pub(crate) bootnodes: Vec<String>,
+    pub(crate) preferred_peers: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SerializedLightClientConfig {
     history_start_block: Option<String>,
+    trust_pinned_cell_deps: Option<bool>,
+    peer_funding_liveness_rpc_url: Option<String>,
+    startup_min_peers: Option<usize>,
+    max_outbound_peers: Option<u32>,
+    startup_script_lag_tolerance: Option<u64>,
+    operational_lag_tolerance: Option<u64>,
     bootnodes: Option<Vec<String>>,
+    preferred_peers: Option<Vec<String>>,
 }
 
 impl LocalLightClientConfig {
     pub(crate) fn build(
         base_dir: PathBuf,
         fiber_chain: &str,
-        upstream_rpc_url: String,
         serialized: SerializedLightClientConfig,
     ) -> Result<Self, String> {
-        let history_start_block = serialized
-            .history_start_block
+        let history_start_block_override = std::env::var(HISTORY_START_BLOCK_ENV)
+            .map(Some)
+            .or_else(|err| match err {
+                std::env::VarError::NotPresent => Ok(None),
+                std::env::VarError::NotUnicode(_) => Err(format!(
+                    "{HISTORY_START_BLOCK_ENV} must contain valid UTF-8"
+                )),
+            })?;
+        let configured_history_start_block = history_start_block_override
             .as_deref()
+            .or(serialized.history_start_block.as_deref())
             .map(parse_hex_block_number)
-            .transpose()?
+            .transpose()?;
+        let ckb_dir = base_dir.join("ckb");
+        let wallet_birthday_path = ckb_dir.join(WALLET_BIRTHDAY_FILE);
+        let legacy_history_start_block_path = ckb_dir.join(LEGACY_HISTORY_START_BLOCK_FILE);
+        let persisted_history_start_block = if configured_history_start_block.is_none() {
+            read_persisted_wallet_birthday_height(&wallet_birthday_path)?
+        } else {
+            None
+        };
+        let history_start_block = configured_history_start_block
+            .or(persisted_history_start_block)
             .unwrap_or_default();
 
         let (chain, bootnodes) = match fiber_chain {
@@ -104,13 +148,49 @@ impl LocalLightClientConfig {
         };
 
         let light_client_dir = base_dir.join("ckb-light-client");
+        let peer_funding_liveness_rpc_url = serialized
+            .peer_funding_liveness_rpc_url
+            .map(validate_peer_funding_liveness_rpc_url)
+            .transpose()?;
+        let max_outbound_peers = serialized.max_outbound_peers.unwrap_or(MAX_OUTBOUND_PEERS);
+        if !(1..=MAX_OUTBOUND_PEERS).contains(&max_outbound_peers) {
+            return Err(format!(
+                "ckb_light_client.max_outbound_peers must be between 1 and {MAX_OUTBOUND_PEERS}"
+            ));
+        }
+        let startup_min_peers = serialized
+            .startup_min_peers
+            .unwrap_or(DEFAULT_REQUIRED_READY_PEERS);
+        if !(1..=max_outbound_peers as usize).contains(&startup_min_peers) {
+            return Err(format!(
+                "ckb_light_client.startup_min_peers must be between 1 and {max_outbound_peers}"
+            ));
+        }
+        let preferred_peers = serialized.preferred_peers.unwrap_or_default();
+        validate_preferred_peers(&preferred_peers)?;
+        if preferred_peers.len() > max_outbound_peers as usize {
+            return Err(format!(
+                "ckb_light_client.preferred_peers cannot contain more than {max_outbound_peers} addresses"
+            ));
+        }
         Ok(Self {
-            mode: data_mode(upstream_rpc_url),
             chain,
             store_path: light_client_dir.join("store"),
             network_path: light_client_dir.join("network"),
             history_start_block,
+            history_start_block_is_explicit: configured_history_start_block.is_some(),
+            wallet_birthday_path,
+            legacy_history_start_block_path,
+            trust_pinned_cell_deps: serialized.trust_pinned_cell_deps.unwrap_or(false),
+            peer_funding_liveness_rpc_url,
+            startup_min_peers,
+            max_outbound_peers,
+            startup_script_lag_tolerance: serialized
+                .startup_script_lag_tolerance
+                .unwrap_or_default(),
+            operational_lag_tolerance: serialized.operational_lag_tolerance.unwrap_or_default(),
             bootnodes,
+            preferred_peers,
         })
     }
 
@@ -127,16 +207,103 @@ impl LocalLightClientConfig {
             LocalChain::Custom(path) => path.display().to_string(),
         }
     }
+
+    pub(crate) fn log_summary(&self) {
+        debug!(
+            chain = %self.chain_label(),
+            store_path = %self.store_path.display(),
+            network_path = %self.network_path.display(),
+            history_start_block = self.history_start_block,
+            peer_funding_liveness_rpc_configured = self.peer_funding_liveness_rpc_url.is_some(),
+            startup_min_peers = self.startup_min_peers,
+            startup_script_lag_tolerance = self.startup_script_lag_tolerance,
+            operational_lag_tolerance = self.operational_lag_tolerance,
+            bootnodes = self.bootnodes.len(),
+            preferred_peers = self.preferred_peers.len(),
+            local_rpc_listen_address = %Self::local_rpc_listen_address(),
+            max_outbound_peers = self.max_outbound_peers,
+            header_ready_timeout_seconds = HEADER_READY_TIMEOUT.as_secs(),
+            remote_data_timeout_seconds = REMOTE_DATA_TIMEOUT.as_secs(),
+            "validated embedded CKB Light Client configuration"
+        );
+    }
+
+    pub(crate) fn network_config(&self) -> Result<NetworkConfig, String> {
+        let bootnodes = self
+            .bootnodes
+            .iter()
+            .map(|address| {
+                address.parse().map_err(|err| {
+                    format!("invalid CKB Light Client bootnode address {address:?}: {err}")
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let whitelist_peers = self
+            .preferred_peers
+            .iter()
+            .map(|address| {
+                address.parse().map_err(|err| {
+                    format!("invalid CKB Light Client preferred peer address {address:?}: {err}")
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+
+        Ok(NetworkConfig {
+            path: self.network_path.clone(),
+            listen_addresses: Vec::new(),
+            public_addresses: Vec::new(),
+            bootnodes,
+            // CKB's network service actively maintains connections to whitelist
+            // peers even when whitelist_only is false. This makes them preferred
+            // data peers while discovery can still find independent peers for
+            // Light Client proof comparison.
+            whitelist_only: false,
+            whitelist_peers,
+            max_peers: self.max_outbound_peers,
+            max_outbound_peers: self.max_outbound_peers,
+            ping_interval_secs: 120,
+            ping_timeout_secs: 1_200,
+            connect_outbound_interval_secs: 15,
+            upnp: false,
+            discovery_local_address: false,
+            bootnode_mode: false,
+            reuse_port_on_linux: false,
+            reuse_tcp_with_ws: false,
+            support_protocols: vec![
+                SupportProtocol::Identify,
+                SupportProtocol::Ping,
+                SupportProtocol::Discovery,
+                SupportProtocol::Feeler,
+                SupportProtocol::DisconnectMessage,
+            ],
+            ..Default::default()
+        })
+    }
 }
 
-#[cfg(not(feature = "disable-ckb-rpc"))]
-fn data_mode(upstream_rpc_url: String) -> CkbDataMode {
-    CkbDataMode::Hybrid { upstream_rpc_url }
-}
-
-#[cfg(feature = "disable-ckb-rpc")]
-fn data_mode(_upstream_rpc_url: String) -> CkbDataMode {
-    CkbDataMode::LightClientOnly
+fn read_persisted_wallet_birthday_height(path: &Path) -> Result<Option<u64>, String> {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(format!(
+                "failed to read wallet birthday {}: {err}",
+                path.display()
+            ))
+        }
+    };
+    let value = serde_json::from_reader::<_, serde_json::Value>(BufReader::new(file))
+        .map_err(|err| format!("failed to parse wallet birthday {}: {err}", path.display()))?;
+    value
+        .get("history_start_block")
+        .and_then(serde_json::Value::as_u64)
+        .map(Some)
+        .ok_or_else(|| {
+            format!(
+                "wallet birthday {} has no valid history_start_block",
+                path.display()
+            )
+        })
 }
 
 fn parse_hex_block_number(value: &str) -> Result<u64, String> {
@@ -150,6 +317,20 @@ fn parse_hex_block_number(value: &str) -> Result<u64, String> {
     }
     u64::from_str_radix(digits, 16)
         .map_err(|err| format!("invalid ckb_light_client.history_start_block {value:?}: {err}"))
+}
+
+fn validate_peer_funding_liveness_rpc_url(value: String) -> Result<String, String> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Err("ckb_light_client.peer_funding_liveness_rpc_url cannot be empty".to_string());
+    }
+    if !value.starts_with("http://") && !value.starts_with("https://") {
+        return Err(
+            "ckb_light_client.peer_funding_liveness_rpc_url must use http:// or https://"
+                .to_string(),
+        );
+    }
+    Ok(value.to_string())
 }
 
 fn reject_builtin_bootnode_override(
@@ -182,6 +363,29 @@ fn validate_custom_bootnodes(bootnodes: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn validate_preferred_peers(peers: &[String]) -> Result<(), String> {
+    let mut unique = std::collections::HashSet::with_capacity(peers.len());
+    for address in peers {
+        if address.trim().is_empty() {
+            return Err("ckb_light_client.preferred_peers cannot contain an empty address".into());
+        }
+        address.parse::<Multiaddr>().map_err(|err| {
+            format!("invalid CKB Light Client preferred peer address {address:?}: {err}")
+        })?;
+        if !address.contains("/p2p/") {
+            return Err(format!(
+                "CKB Light Client preferred peer address {address:?} must include /p2p/<peer-id>"
+            ));
+        }
+        if !unique.insert(address) {
+            return Err(format!(
+                "ckb_light_client.preferred_peers contains duplicate address {address:?}"
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn copy_bootnodes(bootnodes: &[&str]) -> Vec<String> {
     bootnodes
         .iter()
@@ -202,7 +406,6 @@ mod tests {
         let config = LocalLightClientConfig::build(
             PathBuf::from("/tmp/fiber"),
             "mainnet",
-            "http://127.0.0.1:8114".to_string(),
             deserialize("{}").unwrap(),
         )
         .unwrap();
@@ -217,12 +420,25 @@ mod tests {
             PathBuf::from("/tmp/fiber/ckb-light-client/network")
         );
         assert_eq!(config.history_start_block, 0);
+        assert!(!config.history_start_block_is_explicit);
+        assert_eq!(
+            config.wallet_birthday_path,
+            PathBuf::from("/tmp/fiber/ckb/wallet-birthday.json")
+        );
+        assert!(!config.trust_pinned_cell_deps);
+        assert!(config.peer_funding_liveness_rpc_url.is_none());
+        assert_eq!(config.startup_min_peers, DEFAULT_REQUIRED_READY_PEERS);
+        assert_eq!(config.max_outbound_peers, MAX_OUTBOUND_PEERS);
+        assert_eq!(config.startup_script_lag_tolerance, 0);
+        assert_eq!(config.operational_lag_tolerance, 0);
         assert_eq!(config.bootnodes.len(), MAINNET_BOOTNODES.len());
+        assert!(config.preferred_peers.is_empty());
         assert_eq!(
             LocalLightClientConfig::local_rpc_listen_address().to_string(),
             LOCAL_RPC_LISTEN_ADDRESS
         );
         assert_eq!(MAX_OUTBOUND_PEERS, 8);
+        assert_eq!(DEFAULT_REQUIRED_READY_PEERS, 4);
         assert!(REMOTE_DATA_TIMEOUT < Duration::from_secs(10));
         assert_eq!(HEADER_READY_TIMEOUT, Duration::from_secs(120));
     }
@@ -232,12 +448,188 @@ mod tests {
         let config = LocalLightClientConfig::build(
             PathBuf::from("data"),
             "testnet",
-            "http://127.0.0.1:8114".to_string(),
             deserialize("history_start_block: '0x2a'").unwrap(),
         )
         .unwrap();
 
         assert_eq!(config.history_start_block, 42);
+        assert!(config.history_start_block_is_explicit);
+    }
+
+    #[test]
+    fn persisted_wallet_birthday_is_reused_but_an_explicit_height_wins() {
+        let base_dir = std::env::temp_dir().join(format!(
+            "fiber-ffi-light-client-config-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let ckb_dir = base_dir.join("ckb");
+        std::fs::create_dir_all(&ckb_dir).unwrap();
+        std::fs::write(
+            ckb_dir.join(WALLET_BIRTHDAY_FILE),
+            r#"{"history_start_block":4242}"#,
+        )
+        .unwrap();
+
+        let persisted =
+            LocalLightClientConfig::build(base_dir.clone(), "testnet", deserialize("{}").unwrap())
+                .unwrap();
+        assert_eq!(persisted.history_start_block, 4_242);
+        assert!(!persisted.history_start_block_is_explicit);
+
+        let explicit = LocalLightClientConfig::build(
+            base_dir.clone(),
+            "testnet",
+            deserialize("history_start_block: '0x2a'").unwrap(),
+        )
+        .unwrap();
+        assert_eq!(explicit.history_start_block, 42);
+        assert!(explicit.history_start_block_is_explicit);
+
+        std::fs::remove_dir_all(base_dir).unwrap();
+    }
+
+    #[test]
+    fn pinned_cell_dep_trust_requires_explicit_opt_in() {
+        let config = LocalLightClientConfig::build(
+            PathBuf::from("data"),
+            "testnet",
+            deserialize("trust_pinned_cell_deps: true").unwrap(),
+        )
+        .unwrap();
+
+        assert!(config.trust_pinned_cell_deps);
+    }
+
+    #[test]
+    fn peer_funding_liveness_rpc_requires_an_explicit_http_url() {
+        let config = LocalLightClientConfig::build(
+            PathBuf::from("data"),
+            "testnet",
+            deserialize("peer_funding_liveness_rpc_url: ' https://testnet.ckbapp.dev/ '").unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            config.peer_funding_liveness_rpc_url.as_deref(),
+            Some("https://testnet.ckbapp.dev/")
+        );
+
+        for value in ["", "127.0.0.1:8114", "ftp://example.com"] {
+            let error = LocalLightClientConfig::build(
+                PathBuf::from("data"),
+                "testnet",
+                deserialize(&format!("peer_funding_liveness_rpc_url: '{value}'")).unwrap(),
+            )
+            .unwrap_err();
+            assert!(error.contains("peer_funding_liveness_rpc_url"));
+        }
+    }
+
+    #[test]
+    fn startup_script_lag_tolerance_requires_explicit_opt_in() {
+        let config = LocalLightClientConfig::build(
+            PathBuf::from("data"),
+            "testnet",
+            deserialize("startup_script_lag_tolerance: 12").unwrap(),
+        )
+        .unwrap();
+
+        assert_eq!(config.startup_script_lag_tolerance, 12);
+    }
+
+    #[test]
+    fn operational_lag_tolerance_requires_explicit_opt_in() {
+        let config = LocalLightClientConfig::build(
+            PathBuf::from("data"),
+            "testnet",
+            deserialize("operational_lag_tolerance: 6").unwrap(),
+        )
+        .unwrap();
+
+        assert_eq!(config.operational_lag_tolerance, 6);
+    }
+
+    #[test]
+    fn startup_min_peers_is_bounded_by_outbound_capacity() {
+        let config = LocalLightClientConfig::build(
+            PathBuf::from("data"),
+            "testnet",
+            deserialize("startup_min_peers: 2").unwrap(),
+        )
+        .unwrap();
+        assert_eq!(config.startup_min_peers, 2);
+
+        for value in [0, MAX_OUTBOUND_PEERS + 1] {
+            let error = LocalLightClientConfig::build(
+                PathBuf::from("data"),
+                "testnet",
+                deserialize(&format!("startup_min_peers: {value}")).unwrap(),
+            )
+            .unwrap_err();
+            assert!(error.contains("startup_min_peers"));
+        }
+    }
+
+    #[test]
+    fn max_outbound_peers_is_bounded_and_caps_startup_min_peers() {
+        let config = LocalLightClientConfig::build(
+            PathBuf::from("data"),
+            "testnet",
+            deserialize("max_outbound_peers: 4").unwrap(),
+        )
+        .unwrap();
+        assert_eq!(config.max_outbound_peers, 4);
+        assert_eq!(config.network_config().unwrap().max_outbound_peers, 4);
+
+        for value in [0, MAX_OUTBOUND_PEERS + 1] {
+            let error = LocalLightClientConfig::build(
+                PathBuf::from("data"),
+                "testnet",
+                deserialize(&format!("max_outbound_peers: {value}")).unwrap(),
+            )
+            .unwrap_err();
+            assert!(error.contains("max_outbound_peers"));
+        }
+
+        let error = LocalLightClientConfig::build(
+            PathBuf::from("data"),
+            "testnet",
+            deserialize("max_outbound_peers: 2\nstartup_min_peers: 3").unwrap(),
+        )
+        .unwrap_err();
+        assert!(error.contains("startup_min_peers"));
+    }
+
+    #[test]
+    fn preferred_peers_are_kept_separate_from_discovery_bootnodes() {
+        let preferred = MAINNET_BOOTNODES[0];
+        let config = LocalLightClientConfig::build(
+            PathBuf::from("data"),
+            "testnet",
+            deserialize(&format!("preferred_peers: ['{preferred}']")).unwrap(),
+        )
+        .unwrap();
+
+        assert_eq!(config.preferred_peers, vec![preferred]);
+        assert_eq!(config.network_config().unwrap().whitelist_peers.len(), 1);
+        assert_eq!(config.bootnodes.len(), TESTNET_BOOTNODES.len());
+    }
+
+    #[test]
+    fn preferred_peers_require_unique_peer_addresses() {
+        let preferred = MAINNET_BOOTNODES[0];
+        for yaml in [
+            "preferred_peers: ['/ip4/127.0.0.1/tcp/8114']".to_string(),
+            format!("preferred_peers: ['{preferred}', '{preferred}']"),
+        ] {
+            let error = LocalLightClientConfig::build(
+                PathBuf::from("data"),
+                "testnet",
+                deserialize(&yaml).unwrap(),
+            )
+            .unwrap_err();
+            assert!(error.contains("preferred peer") || error.contains("preferred_peers"));
+        }
     }
 
     #[test]
@@ -245,7 +637,6 @@ mod tests {
         let error = LocalLightClientConfig::build(
             PathBuf::from("/tmp/fiber"),
             "specs/dev.toml",
-            String::new(),
             deserialize("{}").unwrap(),
         )
         .unwrap_err();
@@ -254,7 +645,6 @@ mod tests {
         let config = LocalLightClientConfig::build(
             PathBuf::from("/tmp/fiber"),
             "specs/dev.toml",
-            String::new(),
             deserialize(&format!("bootnodes: ['{}']", MAINNET_BOOTNODES[0])).unwrap(),
         )
         .unwrap();
@@ -272,7 +662,6 @@ mod tests {
         let error = LocalLightClientConfig::build(
             PathBuf::from("data"),
             "mainnet",
-            String::new(),
             deserialize("bootnodes: ['/ip4/127.0.0.1/tcp/8114']").unwrap(),
         )
         .unwrap_err();
@@ -283,47 +672,9 @@ mod tests {
     fn rejects_invalid_history_start_block() {
         for value in ["42", "0x", "0xnope"] {
             let serialized = deserialize(&format!("history_start_block: '{value}'")).unwrap();
-            let error = LocalLightClientConfig::build(
-                PathBuf::from("data"),
-                "mainnet",
-                String::new(),
-                serialized,
-            )
-            .unwrap_err();
+            let error = LocalLightClientConfig::build(PathBuf::from("data"), "mainnet", serialized)
+                .unwrap_err();
             assert!(error.contains("history_start_block"));
         }
-    }
-
-    #[cfg(not(feature = "disable-ckb-rpc"))]
-    #[test]
-    fn hybrid_mode_keeps_only_the_fixed_upstream() {
-        let config = LocalLightClientConfig::build(
-            PathBuf::from("data"),
-            "mainnet",
-            "http://127.0.0.1:8114".to_string(),
-            deserialize("{}").unwrap(),
-        )
-        .unwrap();
-
-        assert_eq!(
-            config.mode,
-            CkbDataMode::Hybrid {
-                upstream_rpc_url: "http://127.0.0.1:8114".to_string()
-            }
-        );
-    }
-
-    #[cfg(feature = "disable-ckb-rpc")]
-    #[test]
-    fn light_client_only_mode_discards_the_upstream() {
-        let config = LocalLightClientConfig::build(
-            PathBuf::from("data"),
-            "mainnet",
-            "http://should-not-be-retained.invalid".to_string(),
-            deserialize("{}").unwrap(),
-        )
-        .unwrap();
-
-        assert_eq!(config.mode, CkbDataMode::LightClientOnly);
     }
 }

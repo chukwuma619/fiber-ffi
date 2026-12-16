@@ -1,280 +1,308 @@
-# Fiber FFI 内置 CKB Light Client 方案
+# Fiber FFI Embedded CKB Light Client Design
 
-> 状态：设计草案
+> Status: In progress
 >
-> 目标仓库：`fiber-ffi`
+> Target repository: `fiber-ffi`
 >
-> 约束：第一版优先不修改 Fiber 和 `ckb-light-client` 的源码
+> Constraint: The initial implementation avoids modifying Fiber and `ckb-light-client` upstream source code.
 
-## 1. 方案概述
+## 1. Overview
 
-先说结论：**CKB Light Client 自带的 RPC 不能原样覆盖 Fiber 现在使用的全部 CKB RPC。**大部分请求可以由 Light Client 和本地转换服务完成，但在“不修改 Fiber”的前提下，下列请求需要特别处理：
+Summary first: **CKB Light Client's built-in RPC cannot cover all CKB RPC methods currently used by Fiber as-is, but the requests Fiber actually needs can be fulfilled by Light Client paired with a local RPC translation service.** Under the "no changes to Fiber" constraint, the following methods require special handling:
 
-- `get_epoch_by_number`：Fiber 使用的 CKB SDK 会在计算 cellbase 成熟高度时间接调用。Light Client 不一定保存目标 epoch 的区块头，第一版无法稳定返回与全节点完全一致的结果。
-- `get_live_cell`：Light Client 只能在相关完整脚本已经从 Cell 产生高度扫描到链头时，确定 Cell 是否已花费。对方临时加入的旧 Cell 可能无法在 Fiber 的 10 秒 RPC 超时内完成扫描。
-- `send_transaction`：Light Client 返回成功只表示本地验证通过并放入待广播队列，不表示某个完整节点已经接收进交易池。
+- `get_epoch_by_number`: Called indirectly by the CKB SDK used inside Fiber when computing cellbase maturity height. When a locally proven block header exists for the target epoch, the exact epoch is returned; otherwise, only for the maturity epoch query currently issued by the SDK, a conservative, locally provable maturity height is returned.
+- `get_live_cell`: First retrieves and verifies the transaction that created the cell via Light Client. Already-tracked scripts continue to be judged by Light Client's UTXO index; for peer-supplied funding inputs that are added ad hoc and not tracked locally, an optional same-chain full-node RPC may be explicitly configured to consult only its `live`/`dead` status, ignoring any cell contents it returns.
+- `send_transaction`: Light Client resolves dependencies locally, confirms inputs are still `live`, verifies the transaction, and enqueues it for broadcast. Returning success does not mean a specific full node has accepted it into its mempool or that the transaction is already on-chain.
 
-因此分成两种运行模式：
+When the embedded Light Client is enabled, all Fiber CKB RPC requests are handled by the local gateway with no generic error-based fallback forwarding. The only configurable external request is the liveness check for untracked peer funding inputs; chain data, CellDeps, transaction verification, broadcast, and final confirmation remain the responsibility of Light Client. Any other request that cannot be answered reliably returns an explicit `not-ready` or `unsupported` error.
 
-1. **混合模式**：第一版建议使用。大部分请求由 Light Client 处理；`get_epoch_by_number`、未完成脚本扫描的 `get_live_cell` 和 `send_transaction` 按固定规则发给完整 CKB 节点。
-2. **纯 Light Client 模式**：不访问完整节点 HTTP RPC。第一版只能验证启动、同步和已知脚本查询，不能承诺由 Fiber 构建资金交易。原因是 `DefaultCellCollector` 每次选择资金 Cell 都会调用 `get_epoch_by_number`。要支持真实通道流程，需要修改 Fiber，使用 CKB SDK 的 Light Client 专用组件，并加入脚本注册和 `not-ready` 重试流程。
+A Cargo feature flag in `fiber-ffi` selects the source of CKB on-chain data:
 
-混合模式只能减少完整节点 RPC 的使用，不能去掉对完整节点的信任。`get_epoch_by_number` 和转发的 `get_live_cell` 结果没有经过 Light Client 验证，这一点必须在使用说明中明确写出。
+- Without the Light Client feature enabled: preserves existing behavior. Fiber accesses an external CKB full-node RPC via `CkbConfig.rpc_url`.
+- With `disable-ckb-rpc` enabled: starts the embedded Light Client and the local RPC translation service.
 
-在 `fiber-ffi` 中增加 Cargo 功能开关，用它决定从哪里读取 CKB 链上数据：
+When `disable-ckb-rpc` is enabled, `fiber-ffi` will:
 
-- 未开启 Light Client 功能：保持现有行为。Fiber 通过 `CkbConfig.rpc_url` 访问外部 CKB 全节点 RPC。
-- 开启 `ckb-light-client`：使用混合模式。
-- 开启 `disable-ckb-rpc`：使用纯 Light Client 模式；该功能同时包含 `ckb-light-client`。
-
-开启任一 Light Client 功能时，`fiber-ffi` 将：
-
-1. 在当前进程中启动 `ckb-light-client-lib`。
-2. 在 `127.0.0.1` 的随机端口启动一个本地 CKB JSON-RPC 转换服务。
-3. 转换服务优先调用 Light Client 的内部服务和本地存储接口。混合模式中，只有明确列入允许表的请求可以发给完整节点。
-4. 在内存中把 `CkbConfig.rpc_url` 改为本地转换服务的地址。
-5. 按现有流程启动 Fiber，Fiber 本身无需修改。
+1. Start `ckb-light-client-lib` in the current process.
+2. Start a local CKB JSON-RPC translation service on a random port on `127.0.0.1`.
+3. Have the translation service primarily call Light Client's internal services and local storage APIs; when configured, query `get_live_cell(..., false)` from a same-chain full node only for untracked peer funding inputs.
+4. Override `CkbConfig.rpc_url` in memory to point to the local translation service address.
+5. Start Fiber through its existing startup flow without modifying Fiber itself.
 
 ```mermaid
 flowchart LR
-    F["Fiber 现有代码"] -->|"本机 CKB JSON-RPC"| G["CKB RPC 转换服务"]
-    G -->|"直接调用 Rust 接口"| L["ckb-light-client-lib"]
-    L -->|"CKB P2P 网络"| P["CKB 节点"]
+    F["Existing Fiber code"] -->|"Local CKB JSON-RPC"| G["CKB RPC translation service"]
+    G -->|"Direct Rust API calls"| L["ckb-light-client-lib"]
+    G -.->|"Peer input live/dead reference only"| R["Optional full-node RPC"]
+    L -->|"CKB P2P network"| P["CKB nodes"]
 ```
 
-这个转换服务不会伪造数据。它只把 Light Client 已经验证过的链上数据，或者混合模式中完整节点返回的允许数据，转换成 Fiber 现在使用的 CKB 全节点 RPC 格式。不允许为了让 CKB SDK 继续运行而伪造 `Consensus`、epoch 或脚本扫描进度。
+The translation service never disguises unverified data as on-chain fact. It only converts chain data already verified by Light Client into the CKB full-node RPC format expected by Fiber. The conservative `get_epoch_by_number` result is only used for CKB SDK maturity calculation and never allows cells not locally proven mature to enter the candidate set; neither `Consensus` nor script scan progress is ever fabricated.
 
-内置 Light Client 的核心目的只有一个：为当前进程中的 Fiber 提供必需的 CKB 链上数据、交易验证和交易广播。它不是一个通用的 CKB Light Client，也不向其他程序提供服务。
+The embedded Light Client has one single goal: provide the CKB on-chain data, transaction verification, and transaction broadcast required by Fiber in the current process. It is not a general-purpose CKB Light Client and does not serve external processes.
 
-只有满足下列条件之一的功能才允许启用：
+Features are only enabled if they satisfy at least one of the following:
 
-- Fiber 当前确实会调用。
-- 为了取得、验证或广播 Fiber 所需的数据而必须启用。
-- 为了保存同步结果、恢复运行或排查错误而必须保留。
+- Fiber directly calls it today.
+- It is required to fetch, verify, or broadcast data needed by Fiber.
+- It is required to persist sync state, resume execution, or troubleshoot issues.
 
-不满足这些条件的 RPC、网络监听、网络协议和后台任务全部关闭。以后如果 Fiber 增加了新的需要，再根据 Fiber 源码和测试逐项开启，不能直接照搬 `light-client-bin` 的完整运行方式。
+All other RPCs, network listeners, network protocols, and background tasks remain disabled. If Fiber needs new capabilities in the future, they should be enabled selectively based on Fiber's source code and tests rather than copying `light-client-bin`'s full runtime setup.
 
-## 2. 这一版要做什么
+## 2. Scope of the Initial Version
 
-本节说明第一版必须做到哪些事，以及运行时明确不启用哪些功能。
+This section describes what the initial version must provide and which features are explicitly disabled at runtime.
 
-### 2.1 第一版必须做到
+### 2.1 Required Capabilities
 
-- 不修改 Fiber 源码，实现 Fiber 目前会用到的 CKB RPC 方法，并先完成混合模式。
-- 纯 Light Client 模式不依赖 CKB 全节点的 HTTP RPC，但第一版只承诺验收标准中明确列出的受限流程。
-- 保持现有 `fiber-ffi` C API 不变。用 Cargo 功能开关选择数据来源。普通的主网和测试网运行不要求用户填写 Light Client 配置。
-- 不传 `ckb-light-client` 和 `disable-ckb-rpc` 时，编译结果和现有的外部 RPC 模式保持不变。
-- Light Client 遇到无法处理的请求时，不得因为失败而临时改用外部 RPC。混合模式只能按预先写明的方法和数据覆盖范围转发；纯 Light Client 模式必须直接返回明确错误。
-- 只启动 Fiber 所需的 Light Client 服务。所有无关功能默认关闭，而且不提供运行时开关重新开启。
+- Implement all CKB RPC methods currently used by Fiber without modifying Fiber's source code.
+- Maintain compatibility with existing `fiber_start`, while adding an independent wallet history discovery API and a stable asynchronous `fiber_prepare_ckb` C API. Select the data source via Cargo feature flags. Standard mainnet and testnet runs must not require users to fill out Light Client configuration.
+- When `disable-ckb-rpc` is not enabled, build output and existing external RPC behavior remain unchanged.
+- When Light Client cannot serve a request, never generically forward it to an external RPC; only the explicit peer input liveness query defined in Section 6.3 is permitted.
+- Start only the Light Client services required by Fiber. All unrelated capabilities are off by default with no runtime switch to re-enable them.
 
-### 2.2 不启用的功能
+### 2.2 Disabled Features
 
-- 不实现全部 CKB 全节点 RPC，只实现 Fiber 用到的方法。
-- 不做“Light Client 查不到就转发”的错误回退。混合模式的转发规则必须是固定的，并且可以通过测试逐项核对。
-- 不把本地 RPC 转换服务的地址和端口作为对外接口。该服务只供当前进程中的 Fiber 使用。
-- 不在第一版支持同一进程中多个 Light Client 实例。
-- 不启动 `light-client-bin`，不提供 Light Client 命令行入口，也不启动它自带的公开 RPC 服务。
-- 不公开 `set_scripts`、`get_scripts`、`get_peers`、`local_node_info`、`fetch_header` 和 `fetch_transaction` 等 Light Client RPC。这些功能如有需要，只能由 `fiber-ffi` 在进程内直接调用 Rust 接口。
-- 不监听 CKB P2P 端口，也不接受入站连接，只主动连接远程 CKB 节点。
-- 不启用公开地址、UPnP、端口映射、打洞、WebSocket P2P、bootnode 模式和对外节点发现公告。
-- 不启用浏览器、WASM、钱包界面、区块浏览和通用索引查询等与 Fiber 无关的功能。
-- 不单独启动 Light Client 的 metrics 服务。需要的日志和运行数据并入 `fiber-ffi` 现有的记录方式。
+- Do not implement the entire CKB full-node RPC surface; implement only what Fiber uses.
+- Do not perform generic "forward on Light Client miss/error" fallbacks. The optional full-node RPC is strictly limited to a predefined peer funding input liveness boundary.
+- Do not expose the local RPC translation service's address or port as an external interface. It is solely for Fiber inside the current process.
+- Do not support multiple Light Client instances in the same process in the initial version.
+- Do not invoke `light-client-bin`, expose a Light Client CLI entrypoint, or start its built-in public RPC server.
+- Do not expose Light Client RPCs such as `set_scripts`, `get_scripts`, `get_peers`, `local_node_info`, `fetch_header`, or `fetch_transaction`. When needed, `fiber-ffi` calls internal Rust interfaces directly in-process.
+- Do not listen on a CKB P2P port or accept inbound connections; only establish outbound connections to remote CKB nodes.
+- Do not enable public addresses, UPnP, port mapping, hole punching, WebSocket P2P, bootnode mode, or outbound peer discovery announcements.
+- Do not enable browser/WASM support, wallet UI, block explorer, or generic indexer query features unrelated to Fiber.
+- Do not launch a separate Light Client metrics server. Required logs and metrics integrate into `fiber-ffi`'s existing logging/metrics setup.
 
-### 2.3 必须遵守的原则
+### 2.3 Core Invariants
 
-Light Client 没有查到数据，不一定代表数据不存在，也可能是相关数据还没有同步完成。只有能够确定相关范围已经同步完成时，才能返回“不存在”或“已花费”。
+When Light Client finds no data, that does not necessarily mean the data does not exist—the relevant range may simply not be synced yet. "Not found" or "spent" may only be returned when coverage of the relevant range is confirmed complete.
 
-精简功能不能降低这个判断标准。关闭无关功能后，Fiber 所需的数据验证、重组处理、脚本扫描和交易广播仍必须完整保留。
+Trimming unused components must not relax this invariant. With unrelated features disabled, Fiber's data verification, reorg handling, script scanning, and transaction broadcasting must remain intact.
 
-## 3. 编译开关和运行配置
+## 3. Build Flags and Runtime Configuration
 
-Cargo 功能开关在编译时决定是否包含 Light Client，以及是否允许访问完整节点 HTTP RPC。已经编译好的程序不能在这三种模式之间切换。
+Cargo feature flags determine at compile time whether the embedded Light Client is included. A compiled binary cannot switch between external RPC and embedded Light Client modes at runtime.
 
-### 3.1 Cargo 功能开关
+### 3.1 Cargo Feature Flags
 
 ```toml
 [features]
 default = ["rocksdb", "watchtower"]
-ckb-light-client = [
-    "dep:ckb-light-client-lib",
+disable-ckb-rpc = [
+    "dep:ckb-app-config",
     "dep:ckb-async-runtime",
+    "dep:ckb-hash",
+    "dep:ckb-jsonrpc-types",
+    "dep:ckb-light-client-lib",
     "dep:ckb-network",
     "dep:ckb-stop-handler",
     "dep:jsonrpc-core",
     "dep:jsonrpc-http-server",
 ]
-disable-ckb-rpc = ["ckb-light-client"]
+light-client-rocksdb = ["disable-ckb-rpc", "ckb-light-client-lib/rocksdb"]
+light-client-sqlite = ["disable-ckb-rpc", "ckb-light-client-lib/sqlite"]
+ckb-light-client-portable = ["light-client-rocksdb", "fnn/portable", "dep:ckb-rocksdb"]
 
 [dependencies]
-ckb-light-client-lib = { version = "...", optional = true }
-ckb-async-runtime = { version = "...", optional = true }
-ckb-network = { version = "...", optional = true }
-ckb-stop-handler = { version = "...", optional = true }
-jsonrpc-core = { version = "...", optional = true }
-jsonrpc-http-server = { version = "...", optional = true }
+ckb-light-client-lib = { git = "https://github.com/nervosnetwork/ckb-light-client.git", rev = "7e4ebf23adcb6fd338f77940a76651ace119b191", default-features = false, optional = true }
+ckb-async-runtime = { version = "=1.1.1", optional = true }
+ckb-network = { version = "=1.2.3", optional = true }
+ckb-stop-handler = { version = "=1.1.1", optional = true }
+jsonrpc-core = { version = "18", optional = true }
+jsonrpc-http-server = { version = "18", optional = true }
 ```
 
-`ckb-light-client` 和 `disable-ckb-rpc` 都不加入 `default`。编译方式如下：
+`disable-ckb-rpc` is not included in `default`. Compilation options:
 
-- 不传功能开关：保持现有的外部 CKB 全节点 RPC 模式。
-- `--features ckb-light-client`：编译 Light Client 依赖并使用混合模式。
-- `--features disable-ckb-rpc`：编译 Light Client 依赖并使用纯 Light Client 模式。
+- No extra feature flags: preserves the existing external CKB full-node RPC mode.
+- `--features disable-ckb-rpc`: compiles Light Client dependencies and enables the embedded Light Client (default storage uses RocksDB; mobile/cross-platform builds can select `light-client-sqlite`, `light-client-rocksdb`, or `ckb-light-client-portable`).
+- `build.rs` explicitly rejects combinations that enable both RocksDB and SQLite light-client storage backends at the same time (for example, `light-client-rocksdb` + `light-client-sqlite`, or `ckb-light-client-portable` + `light-client-sqlite`).
 
-`ckb-light-client-lib` 应固定到已发布的版本或某个确定的 Git 提交，正式编译时不要指向会继续变化的分支。本地开发时可以临时使用 `path` 依赖。
+The project pins upstream `ckb-light-client-lib` to a specific commit for reproducible builds.
 
-### 3.2 YAML 配置
+### 3.2 YAML Configuration
 
-主网和测试网的普通运行不需要 `ckb_light_client` 配置。Light Client 使用与 Fiber 相同的 `fiber.chain`，数据目录、网络参数、本机 RPC 地址和超时都由 `fiber-ffi` 决定。
+Standard single-funded runs on mainnet and testnet do not require a `ckb_light_client` section. Light Client uses the same `fiber.chain` as Fiber, while data directories, local RPC address, core timeouts, and protocol sets are managed internally by `fiber-ffi`. To avoid rescanning historical scripts for peer-provided old inputs during dual-funded channel opens, configuring a same-chain `peer_funding_liveness_rpc_url` is recommended.
 
-只有恢复旧节点、导入已有资金的私钥，或者使用自定义链时，才需要填写不能自动确定的内容：
+When restoring an old node, importing a funded private key, running on a custom chain, tuning bounded peer/lag parameters, or enabling peer funding liveness checks, configure the optional fields:
 
 ```yaml
 ckb_light_client:
-  # 无法从 Fiber 本地数据确定脚本起始高度时使用。
-  # 不设置时，为了避免漏掉历史数据，从第 0 块开始。
-  history_start_block: "0x0"
+  # Optional for advanced recovery; defaults to block 0 if neither provided nor persisted.
+  # history_start_block: "0x0"
 
-  # 仅自定义链需要。主网和测试网使用程序内置的 CKB bootnodes。
+  # Optional. Liveness reference only for untracked peer funding inputs; must be on the same chain as fiber.chain.
+  # Returned cell contents are ignored and never used for CellDeps or final transaction verification.
+  peer_funding_liveness_rpc_url: "https://testnet.ckbapp.dev/"
+
+  # Optional. Bounded peer/lag tuning parameters:
+  # startup_min_peers: 4             # Default 4; must be within 1..=max_outbound_peers
+  # max_outbound_peers: 8            # Default 8; must be within 1..=8
+  # startup_script_lag_tolerance: 0  # Default 0
+  # operational_lag_tolerance: 0     # Default 0 (fiber-demo-cli explicitly sets 6)
+
+  # Optional. Prefer maintaining connections to self-hosted or low-latency regional CKB nodes; must include peer id.
+  # Does not disable public peer discovery; at most 8 entries.
+  preferred_peers:
+    - "/ip4/10.0.0.2/tcp/8114/p2p/..."
+
+  # Required only for custom chains. Mainnet and testnet use built-in CKB bootnodes.
   bootnodes:
     - "..."
 ```
 
-以下值固定在 `fiber-ffi` 内部，不作为 YAML 配置：
+The following values are fixed inside `fiber-ffi` and cannot be configured via YAML:
 
-- 数据目录：`<database_prefix>/ckb-light-client/store`。
-- 网络目录：`<database_prefix>/ckb-light-client/network`。
-- 本地 RPC：固定绑定 `127.0.0.1:0`，端口由操作系统选择。
-- P2P 网络：只允许最多 8 个主动连接，不接受外部连接。
-- 区块头准备超时：120 秒。
-- 单次远程数据等待时间：8 秒，必须短于 Fiber 固定的 10 秒 CKB RPC 超时。
+- Data directory: `<database_prefix>/ckb-light-client/store`.
+- Network directory: `<database_prefix>/ckb-light-client/network`.
+- Wallet birthday metadata: `<database_prefix>/ckb/wallet-birthday.json`, bound to network, genesis hash, address, and lock args; once created, it never automatically moves forward.
+- Local RPC bind address: fixed to `127.0.0.1:0`, with an OS-assigned ephemeral port.
+- P2P network listeners and services: empty `listen_addresses` / `public_addresses` (no inbound connections accepted), outbound connections capped at `max_outbound_peers` (`1..=8`, default `8`; `preferred_peers` are prioritized in addition to normal discovery), and fixed `support_protocols` / CKB protocols.
+- Header readiness timeout: 120 seconds.
+- Single remote data wait timeout: 8 seconds (must remain shorter than Fiber's fixed 10-second CKB RPC timeout).
 
-区块头准备超时不用于限制脚本历史扫描。从第 0 块扫描脚本可能需要数小时，不能因为超过 120 秒就把未完成的数据交给 Fiber。
+The 120-second header readiness timeout does not limit historical script scanning. Scanning scripts from block 0 can take hours and must never hand incomplete data to Fiber simply because 120 seconds elapsed.
 
-使用哪条 CKB 链，直接根据 `fiber.chain` 决定，不再单独设置。这样可以避免 Fiber 和 Light Client 连到不同的网络。启动时必须检查两者的创世块哈希是否一致。主网和测试网使用随程序提供的 CKB bootnodes；`fiber.chain` 指向自定义链文件时，必须同时提供该链的 CKB bootnodes，否则拒绝启动。
+The CKB chain is derived directly from `fiber.chain` with no separate chain option, preventing Fiber and Light Client from connecting to different networks. Startup verifies that their genesis hashes match. Mainnet and testnet use bundled CKB bootnodes; when `fiber.chain` points to a custom chain spec file, matching CKB `bootnodes` must be provided or startup is rejected. `preferred_peers` are added to CKB network's whitelist peer list while `whitelist_only` stays disabled: the client actively maintains those connections while continuing to discover independent peers from bootnodes and Discovery for Light Client proof comparison. The filter scheduler never bypasses proof checks; it prioritizes whitelist peers only within candidates that have already proven the current tip. It tracks per-peer filter batch EWMA latency and consecutive failures, rotates peers on request timeouts, applies cooldowns past failure thresholds, and keeps sampling a small number of public nodes for failover and diversity.
 
-配置规则：
+Configuration rules:
 
-- 未开启 Light Client 功能：继续使用 `ckb.rpc_url`，不启动 Light Client，也不读取 `ckb_light_client` 配置。
-- 开启 `ckb-light-client`：先保留 YAML 中的 `ckb.rpc_url` 作为完整节点地址，再在内存中把传给 Fiber 的 `rpc_url` 改为本地转换服务地址。完整节点地址只能由固定允许表中的请求使用。
-- 开启 `disable-ckb-rpc`：忽略 YAML 中的 `ckb.rpc_url`。本地转换服务启动后，在内存中把传给 Fiber 的 `rpc_url` 改为本地地址。遇到不支持或未准备好的请求时直接报错。
-- YAML 不允许覆盖本机 RPC 地址、P2P 监听地址、连接数量和服务列表。这样可以防止内置 Light Client 被配置成对外服务。
+- Without Light Client enabled: continues using `ckb.rpc_url`, does not start Light Client, and ignores `ckb_light_client`.
+- With `disable-ckb-rpc` enabled: `ckb.rpc_url` in YAML is parsed only for compatibility with Fiber's existing config schema and is never retained as an upstream endpoint. In memory, the `rpc_url` passed to Fiber is overwritten with the local gateway address. For dual-funded channels, `peer_funding_liveness_rpc_url` configures the bounded liveness reference.
+- YAML cannot override the local RPC address/port, P2P listen/public addresses, or protocol/service lists, and `max_outbound_peers` / `startup_min_peers` are strictly clamped/validated within safe bounds (`1..=8` and `1..=max_outbound_peers`). This prevents the embedded Light Client from being exposed as an external service or misconfigured.
 
-## 4. `fiber-ffi` 内部模块
+## 4. `fiber-ffi` Internal Modules
 
 ```text
 src/
   ckb_light_client/
-    mod.rs              # 入口和 LocalCkbNodeHandle
-    config.rs           # 生成 LocalLightClientConfig 并检查可选配置
-    runtime.rs          # 组装 Fiber 所需的最小 Light Client 运行环境
-    rpc_server.rs       # 只允许本机访问的 JSON-RPC 服务
-    rpc_router.rs       # 按运行模式和方法决定本地处理或转发
-    rpc_compat.rs       # 转换 RPC 的方法、参数和返回值
-    script_registry.rs  # 注册脚本并记录同步状态
-    readiness.rs        # 检查区块头和过滤数据是否同步完成
+    mod.rs              # Entrypoint and LocalCkbNodeHandle
+    config.rs           # Builds LocalLightClientConfig and validates optional settings
+    runtime.rs          # Assembles the minimal Light Client runtime required by Fiber
+    rpc_server.rs       # Localhost-only JSON-RPC HTTP server (async spawn_blocking handlers)
+    rpc_router.rs       # Local RPC implementations, type conversion, and controlled script tracking
 ```
 
-内部只提供一个 `LocalCkbNodeHandle`，用来启动、访问和停止本地 Light Client。运行模式和完整节点地址保存在 FFI 内部，不交给 Fiber：
+Internally only `LocalCkbNodeHandle` is exposed to start, query, and stop the local Light Client. Fiber's primary RPC endpoint is always the local gateway; configuration optionally holds only `peer_funding_liveness_rpc_url`:
 
 ```rust
-enum CkbDataMode {
-    Hybrid { upstream_rpc_url: String },
-    LightClientOnly,
+struct LocalLightClientConfig {
+    // Light Client chain, storage paths, and bounded network/lag options
+    peer_funding_liveness_rpc_url: Option<String>,
 }
 
 struct LocalCkbNodeHandle {
     rpc_url: String,
-    mode: CkbDataMode,
-    // RPC 服务、网络控制器、数据存储和 Light Client 服务
+    // RPC server, network controller, storage, and Light Client services
 }
 
 impl LocalCkbNodeHandle {
     async fn start(/* ... */) -> Result<Self, LocalCkbError>;
     fn rpc_url(&self) -> &str;
-    async fn wait_chain_ready(&self) -> Result<(), LocalCkbError>;
-    async fn wait_required_scripts(&self) -> Result<(), LocalCkbError>;
+    async fn wait_chain_ready(&self, cancel: &CancellationToken) -> Result<(), LocalCkbError>;
+    async fn wait_required_scripts(&self, cancel: &CancellationToken) -> Result<(), LocalCkbError>;
     async fn shutdown(self);
 }
 ```
 
-`light-client-bin` 的 `RunConfig::execute` 不是可以直接调用的库接口。因此，`runtime.rs` 需要使用 `ckb-light-client-lib` 已经公开的类型，组装下列对象：
+`light-client-bin`'s `RunConfig::execute` is not a reusable library API. Therefore, `runtime.rs` wires together the public types from `ckb-light-client-lib` directly:
 
 - `Storage`
 - `Consensus`
-- `Peers` 和 `PendingTxs`
-- `SyncProtocol`、`RelayProtocol`、`LightClientProtocol` 和 `FilterProtocol`
-- `NetworkService` 和 `NetworkController`
-- `LightClientService` 和 `LightClientChainService`
+- `Peers` and `PendingTxs`
+- `SyncProtocol`, `RelayProtocol`, `LightClientProtocol`, and `FilterProtocol`
+- `NetworkService` and `NetworkController`
+- `LightClientService` and `LightClientChainService`
 
-这些代码都放在 `fiber-ffi` 中，不需要修改 Light Client 源码。
+All of this lives inside `fiber-ffi` without modifying Light Client's source code.
 
-不创建 `LightClientNetworkService`。Fiber 不会调用 `get_peers` 和 `local_node_info`，连接数量和同步状态直接从 `NetworkController`、`Peers` 和存储中读取，用于内部检查和日志。
+`LightClientNetworkService` is not constructed. Fiber never calls `get_peers` or `local_node_info`; peer counts and sync status are read directly from `NetworkController`, `Peers`, and `Storage` for internal readiness checks and logging.
 
-### 4.1 最小网络范围
+### 4.1 Minimal Network Scope
 
-CKB P2P 网络只保留以下能力：
+Only the following capabilities are retained in the CKB P2P network:
 
-| 能力 | 是否保留 | 原因 |
+| Capability | Enabled | Reason |
 |---|---|---|
-| `Identify` | 保留 | 连接后确认远程节点支持的协议，并排除不满足要求的节点；底层网络也要求始终注册它 |
-| `Ping` | 保留 | 发现已经失效的出站连接 |
-| `Discovery` | 保留 | 从内置 bootnodes 找到能够提供 Light Client 和区块过滤数据的节点 |
-| `Feeler` | 保留 | 验证发现的节点地址，维持可用的出站节点列表 |
-| `DisconnectMessage` | 保留 | `Ping`、`Feeler` 和连接检查在断开异常节点时会使用它 |
-| `LightClientProtocol` | 保留 | 验证最新链状态，按哈希获取区块头和交易证明 |
-| `FilterProtocol` | 保留 | 扫描 Fiber 注册脚本对应的区块 |
-| `SyncProtocol` | 保留 | 下载过滤结果中匹配的完整区块；不执行全节点的区块同步 |
-| `RelayProtocol` | 保留 | 广播 Fiber 产生并已经在本地验证的交易 |
-| `Time` 和 `Alert` | 关闭 | Fiber 不读取 CKB 节点时间差警告和全网公告 |
-| `HolePunching` | 关闭 | 不接受入站连接，不需要打洞 |
-| 入站 P2P 连接 | 关闭 | 内置 Light Client 不向其他节点提供服务 |
-| 公开地址、UPnP、打洞和 WebSocket | 关闭 | Fiber 只需要主动连接 CKB 节点 |
-| bootnode 模式和外部节点公告 | 关闭 | 内置 Light Client 不是公共 CKB 节点 |
+| `Identify` | Yes | Confirms remote peer protocol support upon connection and drops incompatible peers; required by the network layer |
+| `Ping` | Yes | Detects dead outbound connections |
+| `Discovery` | Yes | Finds peers supporting Light Client and block filters starting from bundled bootnodes |
+| `Feeler` | Yes | Probes discovered addresses to maintain a healthy outbound peer pool |
+| `DisconnectMessage` | Yes | Used by `Ping`, `Feeler`, and peer checks when disconnecting misbehaving/stale peers |
+| `LightClientProtocol` | Yes | Verifies latest chain state and fetches headers and transaction proofs by hash |
+| `FilterProtocol` | Yes | Scans blocks matching Fiber's registered scripts |
+| `SyncProtocol` | Yes | Downloads full blocks that match filter results; does not perform full-node block sync |
+| `RelayProtocol` | Yes | Broadcasts transactions created and locally verified by Fiber |
+| `Time` and `Alert` | No | Fiber does not read CKB node time-offset warnings or network alerts |
+| `HolePunching` | No | No inbound connections are accepted, so hole punching is unnecessary |
+| Inbound P2P connections | No | The embedded Light Client does not serve other nodes |
+| Public addresses, UPnP, hole punching, and WebSocket | No | Fiber only needs outbound connections to CKB nodes |
+| Bootnode mode and external node announcements | No | The embedded Light Client is not a public CKB node |
 
-`NetworkConfig` 使用空的 `listen_addresses` 和 `public_addresses`，`max_peers` 与 `max_outbound_peers` 都固定为 8，因此只建立主动连接。`upnp`、`bootnode_mode`、`discovery_local_address` 和 `reuse_tcp_with_ws` 全部设为 `false`。
+`NetworkConfig` uses empty `listen_addresses` and `public_addresses`, with `max_peers` and `max_outbound_peers` defaulting to `8` (and YAML `max_outbound_peers` bounded to `1..=8`), establishing outbound connections only. `upnp`, `bootnode_mode`, `discovery_local_address`, and `reuse_tcp_with_ws` are all set to `false`.
 
-底层网络的 `support_protocols` 固定为 `Identify`、`Ping`、`Discovery`、`Feeler` 和 `DisconnectMessage`。传给 `NetworkService` 的 CKB 数据协议固定为 `LightClient`、`Filter`、`Sync` 和 `Relay`。不注册 `Time`、`Alert`、`HolePunching` 或其他协议，也不允许通过 YAML 增加协议。
+Underlying network `support_protocols` are fixed to `Identify`, `Ping`, `Discovery`, `Feeler`, and `DisconnectMessage`. CKB data protocols passed to `NetworkService` are fixed to `LightClient`, `Filter`, `Sync`, and `Relay`. `Time`, `Alert`, `HolePunching`, and other protocols are never registered and cannot be added via YAML.
 
-`RelayProtocol` 不能关闭。`LightClientChainService::send_transaction` 只会完成本地验证并把交易放入待广播队列，仍然需要 `RelayProtocol` 把交易发送给远程 CKB 节点。
+`RelayProtocol` must remain enabled. `LightClientChainService::send_transaction` only verifies the transaction locally and adds it to the pending broadcast queue; `RelayProtocol` is required to actually send the transaction to remote CKB peers.
 
-### 4.2 最小服务范围
+### 4.2 Minimal Service Scope
 
-- 不调用 `light-client-bin::RunConfig::execute`，避免启动完整的 Light Client 程序。
-- 不启动 Light Client 自带的 RPC 服务。
-- `set_scripts`、`get_scripts`、`fetch_header` 和 `fetch_transaction` 只作为进程内 Rust 调用，不注册成 RPC。
-- 本地 RPC 转换服务只注册第 6 节列出的 Fiber 必需方法。
-- 不创建独立的 Light Client 日志服务、metrics 服务或管理接口。
+- Never invoke `light-client-bin::RunConfig::execute`, avoiding a full Light Client standalone daemon.
+- Do not start Light Client's built-in RPC server.
+- Call `set_scripts`, `get_scripts`, `fetch_header`, and `fetch_transaction` only as in-process Rust calls, never as RPC endpoints.
+- Register only the Fiber-required methods listed in Section 6 on the local RPC translation server.
+- Do not start standalone Light Client log servers, metrics servers, or management endpoints.
 
-## 5. 启动和停止顺序
+## 5. Startup and Shutdown Lifecycle
 
-### 5.1 启动
+### 5.1 Startup
+
+When importing a wallet for the first time, callers can first derive the Funding address locally via `fiber_ckb_funding_address`, then call `fiber_ckb_discover_history_start_block`. The discovery API explicitly accepts an external RPC URL plus one of `lock_args`, `pubkey`, or `address`, outputs only a suggested start block height, and neither reads config nor touches Light Client storage. Callers then pass that height into `fiber_prepare_ckb_with_history_start_block`. This keeps external RPC policy, credentials, and lifecycle in the application layer while preparation itself has zero external RPC dependency. When `wallet-birthday.json` already exists, calling `fiber_prepare_ckb` directly suffices.
+
+Mobile and embedded clients use the `prepare` APIs to move header and required-script syncing into an explicit preparation phase. With `disable-ckb-rpc` enabled, the Light Client stays alive after the `ready` callback returns; the subsequent `fiber_start` using the same config and data directory adopts that running instance directly. Without `disable-ckb-rpc`, the prepare APIs still succeed asynchronously and report JSON containing `mode: external_rpc` and `skipped: true`. Callbacks never fire synchronously on the caller's stack, and JSON pointers passed to callbacks are valid only during the callback invocation. The embedded Light Client reports progress states such as `initializing`, `connecting`, `syncing_headers`, and `syncing_scripts` (the same state may repeat with updated progress) through the callback, terminating with either `ready` or `failed`. Callers must keep `user_data` alive at least until the terminal callback returns.
+
+To cancel an in-progress preparation (for example, when a user aborts a long initial historical scan) or to tear down a prepared-but-not-yet-started Light Client before calling `fiber_start`, callers can invoke `fiber_cancel_prepare_ckb()` (or `native::cancel_prepare_ckb()` in Rust). Cancellation triggers the `CancellationToken` observed by `wait_chain_ready` and `wait_required_scripts`, stops the preparation cleanly (reporting `failed` on any active preparation callback), and shuts down the temporary Light Client instance.
+
+For backward compatibility with existing callers, `fiber_start` may still be called directly without calling `fiber_prepare_ckb` first, in which case Light Client preparation runs during startup. If `fiber_start` is called while a preparation is still in progress, it fails explicitly and the application should wait for the preparation callback (or cancel it) before retrying.
 
 ```mermaid
 sequenceDiagram
     participant App
+    participant RPC as External RPC + Indexer
     participant FFI as fiber-ffi
     participant LC as Local Light Client
-    participant GW as RPC 转换服务
+    participant GW as RPC Translation Service
     participant Fiber
 
-    App->>FFI: fiber_start(config)
-    FFI->>FFI: 读取 Fiber 配置和少量可选项
-    FFI->>LC: 打开数据库，启动只出站的 P2P 网络
-    FFI->>GW: 绑定 127.0.0.1:0
-    FFI->>LC: 注册启动必需脚本
-    FFI->>LC: 等待区块头准备完成
-    FFI->>LC: 等待启动必需脚本扫描到所需高度
+    App->>FFI: fiber_ckb_funding_address(config)
+    FFI-->>App: address
+    App->>FFI: discover_history_start_block(RPC, address)
+    FFI->>RPC: Query tip & Funding Lock Cells
+    RPC-->>FFI: Indexer result
+    FFI-->>App: history_start_block
+    App->>FFI: prepare_ckb_with_history_start_block(config, height, callback)
+    FFI->>FFI: Load Fiber config & bounded LC options
+    FFI->>LC: Open DB, start outbound-only P2P network
+    FFI->>GW: Bind 127.0.0.1:0
+    FFI->>LC: Register startup-required scripts
+    FFI->>LC: Wait for headers ready (cancelable via fiber_cancel_prepare_ckb)
+    FFI->>LC: Wait for required scripts sync (cancelable via fiber_cancel_prepare_ckb)
+    FFI-->>App: callback(initializing / connecting / syncing_headers)
+    FFI-->>App: callback(syncing_scripts)
+    FFI-->>App: callback(ready)
+    App->>FFI: fiber_start(same config)
     FFI->>FFI: ckb_config.rpc_url = GW.rpc_url
-    FFI->>Fiber: 执行现有 start_node 后半段
+    FFI->>Fiber: Execute remainder of start_node
     Fiber->>GW: CKB RPC
-    GW->>LC: 读取已验证的本地数据
+    GW->>LC: Read verified local data
 ```
 
-启动流程需要在 `start_node` 读取配置之后、创建 `TypeIDResolver` 之前修改。`TypeIDResolver` 会在 Fiber 启动时马上查询 CKB。因此，本地 RPC 转换服务必须先启动，所需脚本也必须先同步到能够回答启动查询的高度。
+Startup hooks into `start_node` after parsing configuration and before constructing `TypeIDResolver`. Because `TypeIDResolver` queries CKB immediately during Fiber initialization, the local RPC translation service must already be running and required scripts must already be synced to cover startup queries.
 
-等待区块头准备完成最多使用 120 秒。脚本历史扫描不使用这个超时：全新数据库从第 0 块开始扫描可能需要数小时，应持续记录进度并允许调用方停止。只有所需脚本准备好以后才能继续启动 Fiber。后续启动复用已经保存的数据，通常只需要追上新产生的区块。
+Waiting for headers uses at most a 120-second timeout. Historical script scanning is exempt from that 120-second cap: a fresh database scanning from block 0 can take hours, so progress is continuously logged/reported and callers can cancel at any time via `fiber_cancel_prepare_ckb()`. Fiber only proceeds once required scripts are ready. Subsequent startups reuse persisted data and typically only need to catch up on recent blocks.
 
-`parse_config_from_path` 应改为返回 FFI 内部配置，例如：
+`parse_config_from_path` returns an internal FFI config structure such as:
 
 ```rust
 struct ParsedFfiConfig {
@@ -283,100 +311,118 @@ struct ParsedFfiConfig {
 }
 ```
 
-`LocalLightClientConfig` 主要由 `fiber-ffi` 根据 `database_prefix`、`fiber.chain` 和固定值生成，只合并 YAML 中可选的 `history_start_block` 和自定义链 `bootnodes`。使用内置 Light Client 时，再修改 `ParsedFfiConfig.fiber.ckb.rpc_url`。这项修改只存在于 `fiber-ffi` 内存中，不会改写用户的 YAML 文件。
+`LocalLightClientConfig` is derived primarily by `fiber-ffi` from `database_prefix`, `fiber.chain`, and fixed defaults, merged with optional YAML fields (`history_start_block`, startup parameters, `preferred_peers`, `peer_funding_liveness_rpc_url`, and custom-chain `bootnodes`). The standalone discovery API checks Node/Indexer tip, queries the first base CKB cell in ascending Funding Lock order (taking the earliest cell if funded, or Indexer tip if unfunded, minus a caller-supplied or default safety window). Preparation accepts this height, takes the minimum against any persisted height and legacy safety floor, and atomically persists wallet- and network-bound metadata. `startup_min_peers` defaults to `4` (must be within `1..=max_outbound_peers`); `startup_script_lag_tolerance` defaults to `0` (allowing already-persisted script indexes within the tolerance to start and continue catching up in the background); `operational_lag_tolerance` defaults to `0` (controlling the maximum allowed lag between the latest verified header and the operational indexed snapshot exposed to Fiber; `fiber-demo-cli`'s demo config uses `6`). When embedded Light Client is enabled, `ParsedFfiConfig.fiber.ckb.rpc_url` is updated only in memory without modifying the user's YAML file.
 
-### 5.2 停止
+The local RPC no longer exposes a rapidly advancing Light Client header tip alongside a slightly slower script indexer tip. Instead, it defines the operational tip as the height covered completely by all registered required scripts, and serves that verified snapshot consistently across `get_tip_header`, `get_tip_block_number`, `get_indexer_tip`, cell queries, and pre-send liveness validation. Each transaction validation snapshots the operational tip at the start so newly arriving headers do not shift completion targets mid-flight. Consequently, readiness checks whether the operational snapshot is within tolerance of the real header tip instead of chasing a fleeting `lag = 0` instant.
 
-停止顺序应当是：
+When indexing lags behind, `fiber_ckb_readiness` includes a `wait_estimate` object (`lower_seconds`, `upper_seconds`, `retry_after_seconds`, and `confidence`). Initial queries produce a `low`-confidence range based on 1,000-block filter batches, a 3-second scheduler cycle, and a 60-second peer request timeout; consecutive queries on the same handle switch to `measured` estimates derived from observed `indexed_block_number` advancement. The last measured speed is retained when reaching `lag = 0` so a single new block does not immediately drop confidence back to low; confidence only degrades to `stalled` (widening the upper bound) if no progress is observed over a full 60-second peer request window. These values are UI hints, not guarantees—matched block downloads, peer switches, or advancing chain tips can extend actual sync time.
 
-1. 停止 Fiber 内部服务和 watchtower，不再产生新的 CKB RPC 请求。
-2. 关闭本地 RPC 服务，并等待已经接收的请求处理完成。
-3. 停止 Light Client P2P 网络。
-4. 把 Light Client 数据写入磁盘，然后释放存储资源。
+### 5.2 Shutdown
 
-`RunningNode` 增加：
+The shutdown order is:
+
+1. Stop internal Fiber actors and watchtower so no new CKB RPC requests are generated.
+2. Close the local RPC server and wait for in-flight handlers to finish.
+3. Stop the Light Client P2P network.
+4. Flush Light Client storage to disk and release storage resources.
+
+`RunningNode` holds:
 
 ```rust
-#[cfg(feature = "ckb-light-client")]
+#[cfg(feature = "disable-ckb-rpc")]
 local_ckb: Option<LocalCkbNodeHandle>,
 ```
 
-当前 CKB 网络使用 `ckb-stop-handler` 提供的全局停止信号 `CancellationToken`，而且这个信号只能使用一次。在不修改 Light Client 源码的前提下，第一版有以下限制：
+Error paths in `start_node` after acquiring ownership of `local_ckb` cleanly await `local_ckb.shutdown().await` before returning, and `LocalCkbNodeHandle::drop` includes a bounded fallback shutdown if the handle is dropped without an explicit `shutdown()`.
 
-- 同一进程最多一个本地 Light Client。
-- 调用全局停止方法后，不保证能在同一进程中重新创建 Light Client。
-- 后续版本需要让 Light Client 支持单个实例的停止信号，或者把 Light Client 放到独立进程中，才能支持完整重启。
+Because CKB network uses a process-global `CancellationToken` from `ckb-stop-handler` that can only be triggered once, the initial implementation has the following constraints without modifying Light Client upstream:
 
-## 6. RPC 转换服务
+- At most one local Light Client instance per process.
+- Triggering global shutdown does not guarantee another Light Client instance can be started in the same process.
+- Full multi-cycle in-process restarts require upstream per-instance stop tokens or running Light Client in a separate process.
 
-本地 RPC 转换服务只实现 Fiber 会用到的方法。每个方法的参数和返回值都要与 CKB JSON-RPC 保持一致。
+## 6. RPC Translation Service
 
-RPC 方法列表以 Fiber 源码和端到端测试为准。Light Client 已经提供某个方法，不能作为本地 RPC 也要开放该方法的理由。增加新方法前，必须先找到 Fiber 的调用位置并补充测试。
+The local RPC translation service implements only the methods Fiber calls. Every method matches CKB JSON-RPC parameters and response formats.
 
-| CKB RPC | Light Client 或本地转换实现 | 混合模式路由 |
+The method allowlist is governed strictly by Fiber source code and E2E tests. A method existing in Light Client is never sufficient reason to expose it locally. Before adding a new method, its Fiber call site and test coverage must be identified.
+
+Blocking handlers inside `rpc_server.rs` run asynchronously via `tokio::task::spawn_blocking` so slow P2P fetches or peer-funding liveness HTTP calls cannot starve fast local RPC methods on the 2-thread HTTP server. `get_cells` and `get_transactions` validate `script_search_mode` strictly and reject unknown or non-string values with `InvalidParams`.
+
+| CKB RPC | Light Client / Local Translation Implementation | Fixed Routing |
 |---|---|---|
-| `get_cells` | 调用 `LightClientService::get_cells`，转换 `SearchKey`、分页参数和 Cell JSON | 本地处理，不回退 |
-| `get_transactions` | 调用 `LightClientService::get_transactions`，支持 Fiber 使用的两种返回格式 | 本地处理，不回退 |
-| `get_tip_header` | 调用 `LightClientChainService::get_tip_header` | 本地处理 |
-| `get_tip_block_number` | 读取最新区块头的 `number` | 本地处理 |
-| `get_indexer_tip` | 返回所有当前必需脚本中最慢的已处理高度，以及该高度的区块哈希 | 必须本地处理，不能使用完整节点 indexer 的进度 |
-| `get_consensus` | 把启动 Light Client 时使用的 `Consensus` 转成 CKB JSON | 本地处理，不得改动共识参数 |
-| `get_epoch_by_number` | 纯 Light Client 第一版无法保证回答 `DefaultCellCollector` 请求的 epoch，因此返回 `unsupported` | 固定发给完整节点 |
-| `get_block_by_number` | Fiber 目前只会查询第 `0` 块，因此返回 Light Client 的创世块 | 本地处理；其他高度返回 `unsupported` |
-| `get_header` | 先在本地查询，查不到时通过 Light Client P2P 调用 `fetch_header` | 本地处理，支持 JSON 和编码后的二进制格式 |
-| `get_header_by_number` | 先调用 `storage.get_block_hash(number)` 获取哈希，再查询区块头 | 本地无数据时返回 `not-ready`，不回退 |
-| `get_block_median_time` | 读取目标区块头及其父链，再使用 CKB 共识算法计算 | watchtower 只查询链头，使用 Light Client 已证明的最近区块头本地处理 |
-| `get_transaction` | 先在本地查询，查不到时通过 Light Client P2P 调用 `fetch_transaction` | 本地处理，支持 `verbosity` 和 `only_committed` 参数 |
-| `get_live_cell` | 相关完整脚本已经扫描到链头时，根据交易和 UTXO 索引判断 | 本地无法确定时固定发给完整节点 |
-| `send_transaction` | 纯 Light Client 模式先检查所有输入，再调用 `LightClientChainService::send_transaction` | 第一版固定发给完整节点，保持 Fiber 当前依赖的返回含义 |
+| `get_cells` | Calls `LightClientService::get_cells`, translates `SearchKey`, pagination cursor, and Cell JSON; validates `script_search_mode` | Local only, no fallback |
+| `get_transactions` | Calls `LightClientService::get_transactions`, supports both Fiber return formats; validates `script_search_mode` | Local only, no fallback |
+| `get_tip_header` | Returns operational-tip header via `LightClientChainService` / verified storage | Local only |
+| `get_tip_block_number` | Reads `number` of the operational-tip header | Local only |
+| `get_indexer_tip` | Returns the minimum processed height across all currently required scripts and its block hash | Strictly local; never uses a full-node indexer tip |
+| `get_consensus` | Converts the `Consensus` used to start Light Client into CKB JSON | Local only; never alters consensus parameters |
+| `get_epoch_by_number` | Returns exact epoch when a locally proven header exists in that epoch; otherwise returns a locally provable conservative maturity view for `DefaultCellCollector`'s maturity query | Local only, no fallback; unprovable other historical epochs return `not-ready` |
+| `get_block_by_number` | Fiber currently queries only block `0`, so returns Light Client's genesis block | Local only; other heights return `unsupported` |
+| `get_header` | Checks local storage first; on miss, invokes `fetch_header` over Light Client P2P | Local only; supports JSON and binary formats |
+| `get_header_by_number` | Calls `storage.get_block_hash(number)` then resolves the header | Returns `not-ready` if absent locally, no fallback |
+| `get_block_median_time` | Reads the target header and its ancestors and computes median time per CKB consensus rules | Watchtower queries chain tip; computed locally from recent proven headers |
+| `get_transaction` | Checks local storage first; on miss, invokes `fetch_transaction` over Light Client P2P | Local only; supports `verbosity` and `only_committed` |
+| `get_live_cell` | Fetches & verifies creating tx and cell data via Light Client P2P; tracked scripts check local UTXO index, untracked peer funding inputs may query an explicitly configured same-chain RPC for `live`/`dead` only | Fixed routing; external RPC is liveness-only, errors never fall back elsewhere |
+| `send_transaction` | Fetches & verifies inputs, CellDeps, DepGroups, and HeaderDeps; tracked inputs check UTXO filter, untracked inputs may reuse bounded liveness check; verifies locally via `LightClientChainService::send_transaction` and enqueues | CellDeps, cell content, verification, and broadcast stay local/Light Client; success only means locally queued |
 
-当前 Fiber 生产代码没有调用 `get_cells_capacity`、`estimate_cycles` 和 `get_genesis_block`，因此第一版不对 Fiber 公开这三个 RPC。`get_genesis_block` 只在转换服务内部用来实现 `get_block_by_number(0)`。如果 Fiber 以后开始调用，必须先补充调用位置和对比测试，再对本地服务开放。
+Fiber production code does not call `get_cells_capacity`, `estimate_cycles`, or `get_genesis_block`, so they are not exposed to Fiber in the initial release (`get_genesis_block` is only used internally to implement `get_block_by_number(0)`).
 
-除上表方法外，其余方法统一返回 `method not found`。尤其不能公开 Light Client 的 `set_scripts`、`get_scripts`、`get_peers`、`local_node_info`、`fetch_header` 和 `fetch_transaction`。本地服务不提供 CORS、WebSocket RPC、订阅、管理方法和调试方法。默认拒绝 JSON-RPC 批量请求；如果以后确认 Fiber SDK 必须使用批量请求，再只实现它实际使用的格式和数量限制。
+All unlisted methods return `method not found`. In particular, Light Client's `set_scripts`, `get_scripts`, `get_peers`, `local_node_info`, `fetch_header`, and `fetch_transaction` must never be exposed. The local server rejects CORS, WebSocket RPC, subscriptions, management/debug methods, and JSON-RPC batch requests by default.
 
-### 6.1 编码后的二进制格式
+### 6.1 Encoded Binary Formats
 
-当前 Fiber 会发送以下请求：
+Fiber issues the following binary requests:
 
-- `get_transaction(hash, 0, true)` 获取二进制编码的已确认交易。
-- `get_header(hash, 0)` 获取二进制编码的区块头。
+- `get_transaction(hash, 0, true)` to obtain a Molecule-encoded committed transaction.
+- `get_header(hash, 0)` to obtain a Molecule-encoded header.
 
-Light Client 现有的 RPC 只接收哈希，并返回 JSON 对象。本地转换服务还需要解析可选参数。当 `verbosity = 0` 时，它应当把 Molecule 编码后的二进制数据返回为 JSON 十六进制字符串。
+Light Client's native RPC accepts only hashes and returns JSON objects. The local translation service parses optional parameters and, when `verbosity = 0`, returns the Molecule-encoded bytes as a `0x`-prefixed hex JSON string.
 
-Light Client 的 `TransactionWithStatus` 只有 `status` 和 `block_hash`，但 Fiber watchtower 还会读取 `tx_status.block_number`。本地转换服务必须从交易对应的区块头补上 `block_number`。`tx_index`只有在 Light Client 确实保存了该值时才能返回，不能把内部占位值当成真实交易位置。
+Light Client's `TransactionWithStatus` provides only `status` and `block_hash`, whereas Fiber's watchtower also reads `tx_status.block_number`. The local translation service populates `block_number` from the transaction's block header. `tx_index` is returned only when Light Client actually recorded a real transaction index—internal sentinel placeholder values (`u32::MAX`) are omitted (`null`) so callers never mistake a placeholder for a real block index.
 
-### 6.2 等待远程数据
+### 6.2 Waiting for Remote Data
 
-`fetch_header` 和 `fetch_transaction` 的状态会按 `Added -> Fetching -> Fetched/NotFound` 的顺序变化。Fiber 要求普通 RPC 请求在 10 秒内结束。本地转换服务应当：
+`fetch_header` and `fetch_transaction` progress through `Added -> Fetching -> Fetched/NotFound`. Because Fiber enforces a 10-second RPC timeout, the local translation service:
 
-1. 先查询本地存储。
-2. 本地没有数据时，向远程节点请求数据。
-3. 在内部固定的 8 秒内定期检查结果。
-4. 超时后仍然无法确定结果时，返回专用的 JSON-RPC 错误，例如 `-32010 light client data not ready`。
+1. Queries local storage first.
+2. Initiates a remote P2P fetch if absent locally.
+3. Polls within a fixed 8-second budget.
+4. Returns a dedicated JSON-RPC error (`-32010 light client data not ready`) on timeout instead of pretending the item does not exist.
 
-必须区分“数据还没有同步完成”和“数据确实不存在”。否则，Fiber 可能把还没有同步的交易误判为已丢失。
+"Not yet synced" must always be distinguished from "genuinely not found", otherwise Fiber could misinterpret an unsynced transaction as dropped or lost.
 
 ### 6.3 `get_live_cell`
 
-`get_live_cell` 是第一版最容易出错的方法。Light Client 在过滤区块时会维护 UTXO 索引，用来记录 Cell 是否已花费。但是，它的通用 `CellProvider::cell` 只要找到产生 Cell 的交易，就会暂时把该 Cell 当成未花费。因此，不能把这个结果直接返回给 Fiber。
+`get_live_cell` cannot rely on Light Client's generic `CellProvider::cell`, which treats historical outputs as unspent as soon as the creating transaction exists. For wallet and tracked channel scripts, reliable `live`/`dead` status comes from the UTXO filter index covering creation through the operational tip. However, for old cells introduced ad hoc by a peer during cooperative dual-funding, rescanning the peer script's full history rarely completes within Fiber's 10-second RPC timeout.
 
-建议算法：
+The local implementation executes the following fixed pipeline within a shared 8-second deadline:
 
-1. 获取产生该 Cell 的交易，并用 out point（交易输出位置）确定 Cell 在交易中的位置。本地没有该交易时，向远程节点请求。
-2. 从交易输出中取出 lock script（锁脚本）、type script（类型脚本）和产生该 Cell 的区块高度。
-3. 确保 Light Client 已从该区块或更早的区块开始同步相关脚本。
-4. 使用完整的 out point 在 live-cell 索引中查询。
-5. 只有在索引已经追上最新区块、并且找不到该 out point 时，才能返回 `dead`。
-6. 无法确定时返回 `not-ready` 错误，不得返回 `dead`。
+1. Fetch and verify the creating committed transaction via Light Client P2P. If missing, uncommitted, or out-of-bounds output index, return CKB RPC-compatible `unknown`.
+2. Extract `output` and `data` strictly from the Light Client-verified transaction; ignore any `cell`, `output`, `data`, or `block_hash` returned by an external RPC.
+3. If the full lock/type script is locally tracked, wait for it to reach the snapshot's operational tip, then query the UTXO index. Incomplete coverage or timeout returns `-32010`.
+4. If neither script is tracked and `peer_funding_liveness_rpc_url` is configured, verify the external RPC's genesis hash matches and call `get_live_cell(out_point, false)`. Only `live` proceeds; `dead` and `unknown` are treated as unavailable, while network errors, timeouts, unexpected statuses, and chain mismatches return `not-ready`.
+5. Construct the returned cell from Steps 1–2's Light Client data, including `data` according to `with_data`. `include_tx_pool = true` explicitly returns `unsupported`.
 
-模式区别：
+This is a strictly scoped input-type route, not a generic "fallback on local miss" forwarder. Tracked scripts always use the local UTXO index; without a configured reference RPC, untracked peer inputs return `not-ready` without silently registering historical scripts during reads. CellDeps never use external liveness results. A dishonest or stale external RPC can only affect availability: a fake `dead` rejects a valid channel open, while a fake `live` lets a spent input proceed to local verification / P2P relay where full nodes reject the invalid transaction and Light Client will never confirm it. Because cell contents are never taken from the external RPC, it cannot trick Fiber into signing over a forged output.
 
-- 混合模式：如果脚本还没有从 Cell 产生高度扫描到链头，该请求按固定规则发给完整节点，同时可以在后台继续注册和扫描该脚本。
-- 纯 Light Client 模式：返回 `not-ready` 并在后台继续扫描。当前 Fiber 收到对方的 `TxUpdate` 后会同步验证对方新增的每个输入，还没有专门等待脚本扫描完成后自动重试的流程。因此第一版不能把这种情况列入纯 Light Client 模式的验收范围。
+### 6.4 `send_transaction`
 
-### 6.4 CKB SDK 间接调用的 RPC
+`send_transaction` never forwards transactions to a full-node RPC and never waits for P2P peer acceptance acknowledgments (CKB's relay protocol has no mempool accept/reject ACK, so waiting does not upgrade local queuing into mempool acceptance).
 
-Fiber 的源码里不一定能直接搜到所有 RPC 方法名。资金交易使用的 `ckb_sdk::DefaultCellCollector` 还会间接调用：
+The local success boundary is fixed as:
+
+1. Fetch and verify referenced inputs, CellDeps, DepGroup members, and HeaderDeps via Light Client P2P within a shared 8-second deadline.
+2. Check committed inputs using local UTXO filter coverage for tracked lock/type scripts; untracked inputs may reuse the bounded liveness reference from Section 6.3. Unpinned CellDeps and DepGroup members always require full Light Client script coverage—never external RPC.
+3. Check input conflicts among locally queued pending broadcasts. Resubmitting the identical transaction is idempotent and re-enqueues it; conflicting spends of the same input by different transactions are rejected.
+4. Run Light Client transaction verification (non-contextual checks, `since`, capacity, minimum fee rate, DAO rules, and Script VM execution).
+5. Upon insertion into `PendingTxs`, immediately return the transaction hash while `RelayProtocol` broadcasts asynchronously.
+
+Fiber and watchtower continue polling `get_transaction` for `pending`/`committed` states and retry per existing logic. Success here must never be interpreted as peer mempool acceptance, proposal, or confirmation. Light Client's in-memory pending pool holds at most 64 transactions; local input reservations for evicted uncommitted transactions are cleaned up on subsequent submissions.
+
+### 6.5 Indirect RPC Calls from CKB SDK
+
+Not every RPC method is obvious from grepping Fiber alone. `ckb_sdk::DefaultCellCollector` indirectly calls:
 
 - `get_consensus`
 - `get_tip_header`
@@ -385,330 +431,290 @@ Fiber 的源码里不一定能直接搜到所有 RPC 方法名。资金交易使
 - `get_indexer_tip`
 - `get_cells`
 
-RPC 清单和测试必须把这些间接调用一起统计。`get_indexer_tip` 反映的必须是 Light Client 脚本扫描进度，不能转发到完整节点，否则 CKB SDK 会在 Light Client 还没扫描完成时误以为索引已经准备好。
+The RPC allowlist and tests must include all of these indirect calls. `get_indexer_tip` must reflect Light Client's script scan progress—never forwarded to a full node—otherwise the CKB SDK assumes indexing is caught up before Light Client finishes scanning.
 
-`DefaultCellCollector::collect_live_cells_async` 每次执行时都会先调用成熟高度计算，随后才读取可用 Cell。在已经运行较长时间的链上，这个计算会调用 `get_epoch_by_number`。因此，只要 Fiber 仍使用 `DefaultCellCollector`，纯 Light Client 模式就不能把“构建资金交易”列为可用功能；即使资金脚本已经同步完成也一样。
+Each invocation of `DefaultCellCollector::collect_live_cells_async` computes cellbase maturity first by calling `get_epoch_by_number(floor(tip_epoch - cellbase_maturity))`.
 
-### 6.5 `send_transaction` 的输入检查
+Because Light Client does not maintain a directory of arbitrary historical epochs, the local handler handles two cases:
 
-`LightClientChainService::send_transaction` 会使用 Light Client 的 `CellProvider` 验证交易。该 `CellProvider` 只要找到产生 Cell 的交易，就会先把 Cell 交给验证器，它自身不检查 UTXO 索引中的花费状态。
+- A locally proven header exists in the target epoch: derive exact `start_number` and `length` from the header's epoch fraction.
+- The target matches the SDK's current maturity query epoch and no header from that epoch is stored locally: pick the highest locally proven header whose epoch fraction does not exceed the maturity point and return a maturity-compatible view `{ start_number: header_height, length: 1 }`, causing CKB SDK to compute that block as max mature height.
 
-因此纯 Light Client 模式在调用 `send_transaction` 之前，必须对每个输入执行与第 6.3 节相同的完整性检查。任意一个输入没有准备好时，整个交易返回 `not-ready`，不能先放入广播队列。
+This second branch is a conservative compatibility layer specifically for Fiber's cell collector, not a general historical epoch lookup. Because Light Client only indexes candidate cells whose creating header was fetched locally, unverified cellbase cells cannot falsely pass as mature. Future epochs return `null`; all other unproven historical epochs return `not-ready`.
 
-## 7. 脚本注册和同步状态
+## 7. Script Registration and Sync Status
 
-Light Client 只下载与已注册脚本相匹配的区块数据。因此，区块头已经同步，不代表 Fiber 要查询的数据也已经同步完成。
+Light Client only downloads blocks matching registered scripts. Therefore, synced headers alone do not mean Fiber's required cell/transaction history is synced.
 
-### 7.1 启动时预注册
+### 7.1 Startup Pre-Registration
 
-在启动 Fiber 之前，至少要注册以下脚本：
+Before starting Fiber, at least the following scripts must be registered:
 
-- 根据 CKB 私钥生成的节点资金来源锁脚本（lock script）。
-- Fiber `scripts` 配置中，Type ID 依赖解析器会查询的完整脚本。
-- UDT 白名单中可以确定为完整脚本的项。正则表达式或通配 `args` 不能当成 Light Client 所需的完整脚本。
-- 可以从本地 Fiber 存储中恢复的现有通道、资金和承诺交易脚本。
+- Node funding lock script derived from the CKB private key.
+- Full scripts resolved by `TypeIDResolver` from Fiber's `scripts` configuration.
+- Exact, non-wildcard scripts in the UDT whitelist (regexes or wildcard `args` cannot be registered as Light Client scripts).
+- Existing channel, funding, and commitment scripts recovered from Fiber's local storage.
 
-每个脚本的扫描起点按以下顺序确定：
+Each script's start block height is determined in priority order:
 
-1. 已有通道和链上交易使用 Fiber 本地存储中能够确定的最早相关区块高度。
-2. Fiber 自带合约使用程序中记录的部署高度。
-3. 确定为本次新生成、此前没有使用过的资金脚本，从 Light Client 当前最新高度开始。
-4. 其他脚本使用 `history_start_block`；没有设置时从第 0 块开始，避免漏掉历史数据。
+1. Existing channels and on-chain transactions use the earliest relevant block height derivable from Fiber's local storage.
+2. Bundled Fiber contracts use their built-in deployment block heights.
+3. Newly generated funding scripts verified as never previously used start from Light Client's current tip height.
+4. Funding scripts prioritize the persisted wallet birthday; on first run without a persisted birthday, applications may use the standalone discovery API against a trusted RPC/Indexer to find the earliest base CKB cell height and pass it explicitly to prepare. Any other indeterminate scripts use explicit `history_start_block` or fall back to block `0` to prevent missing historical funds.
 
-不能为了缩短同步时间，把无法判断的旧脚本直接当成新脚本。
+Never treat an uncertain existing script as a brand-new script just to shorten sync time.
 
-`ScriptStatus.block_number` 表示该脚本已经处理到的高度，不是“下一个要扫描的区块”。如果要包含第 `N` 块，且 `N > 0`，注册时应传入 `N - 1`。第 0 块传入 `0`，Light Client 会单独处理创世块。如果直接把 Cell 产生高度 `N` 当成 `ScriptStatus.block_number`，就会跳过创建该 Cell 的区块。
+`ScriptStatus.block_number` records the highest block **already processed**, not the next block to scan. To include block `N` (`N > 0`), registration must pass `N - 1`; for block `0`, pass `0` (Light Client handles genesis separately). Passing cell creation height `N` directly would skip the very block that created the cell.
 
-### 7.2 运行时动态注册
+### 7.2 Runtime Script Handling
 
-本地 RPC 转换服务收到 `get_cells` 或 `get_transactions` 请求时，应当：
+When the local RPC translation service receives `get_cells` or `get_transactions`, read queries are never treated as implicit script-registration commands:
 
-1. 当 `script_search_mode` 是 `Exact` 时，从 `SearchKey` 中取出完整脚本和脚本类型。
-2. 调用 `set_scripts(..., Partial)` 添加新脚本，不删除已有脚本。
-3. 多个请求同时注册相同脚本时，只执行一次，避免重复扫描旧区块。
-4. 等待该脚本的 `block_number` 追上当前最新区块，然后再返回查询结果。
+1. Validate `script_search_mode` strictly (reject unknown or non-string modes with `InvalidParams`). When `script_search_mode` is `Exact`, extract the full script and script type from `SearchKey`.
+2. If the script is already in the startup set or controlled channel-transaction chain set, wait until its `block_number` reaches `required_script_target_tip` — `max(indexed_tip, network_tip - operational_lag_tolerance)` — then return the query result.
+3. If the script is not in the subscribed set, return an explicit `not-ready` error instructing the caller to register the script before starting; never implicitly call `set_scripts` and never return a misleading empty array.
 
-Fiber 的 CKB RPC 超时时间目前是 10 秒。新注册的脚本如果需要从创世块开始扫描，很可能无法在一次 RPC 请求中完成。因此，应当尽可能从 Fiber 本地存储中找到已知脚本，并在启动时注册。遇到还没有同步完成的新脚本时，应当返回明确的 `not-ready` 错误，不得返回空数组。
+Fiber's CKB RPC timeout is 10 seconds. Historical scans cannot reliably complete inside a single RPC request, and hiding `set_scripts` in read paths causes upstream Light Client to reset matched-block state, roll back the global filter cursor, and invalidate in-flight responses. Therefore, all historically significant scripts must be registered upfront before startup.
 
-`Prefix` 模式需要单独处理。Fiber 的 network 和 watchtower 会用承诺交易脚本前缀查询 Cell 和交易，但 CKB 区块过滤器匹配的是完整脚本哈希。不能把前缀 `SearchKey` 直接传给 `set_scripts`。
+`Prefix` queries require special handling: Fiber's network and watchtower query commitment scripts by prefix, whereas CKB block filters match full script hashes. Prefix `SearchKey`s cannot be passed to `set_scripts`.
 
-完整脚本应当从下列位置取得：
+Complete scripts for commitment/channel tracking are extracted from controlled local sources:
 
-- 启动时从 Fiber 本地通道和 watchtower 数据中恢复。
-- 收到 `send_transaction` 时，从 Fiber 产生的交易输出中取得。
-- `get_transaction` 或 `fetch_transaction` 得到已确认交易时，从交易输出中取得。如果交易位于第 `N` 块，新脚本必须从 `N - 1` 注册并重新处理第 `N` 块。
+- Recovered at startup from Fiber's local channel and watchtower storage.
+- Extracted from transaction outputs submitted through `send_transaction`.
+- Extracted from outputs of a committed transaction returned by `get_transaction` **only if** that transaction spends at least one input protected by an already-registered script (arbitrary `CellDep` or unrelated transaction queries must never expand subscriptions). If the transaction was mined at block `N`, the newly discovered script registers with first covered block `N` (underlying `ScriptStatus.block_number = N - 1`), rescanning only the necessary suffix.
 
-通道强制关闭交易会花费已注册的 funding Cell。CKB 区块过滤器包含交易输入对应的 lock 和 type 脚本哈希，因此可以先用 funding 脚本发现强制关闭交易，再从它的输出中注册完整的 commitment 脚本。Prefix 查询只能在这些完整脚本已经同步完成后返回结果。
+The initial covered heights of dynamically discovered scripts are persisted separately. As long as required scripts and wallet birthday remain unchanged across restarts, these controlled dynamic scripts and their scan progress are preserved; if the marker version or required script set changes, a safe rebuild cleans up any scripts left over from older unconditional discovery behavior.
 
-### 7.3 Fiber 的启动条件
+Channel force-close transactions spend registered funding cells. Because CKB block filters index input lock and type script hashes alongside output script hashes, registering the funding script discovers the closing transaction first, allowing the full commitment scripts in its outputs to be registered before `Prefix` queries succeed.
 
-Fiber 启动前必须满足：
+### 7.3 Fiber Startup Prerequisites
 
-- Light Client 的创世块哈希与 Fiber 链配置一致。
-- Light Client 已经取得至少 4 个有效节点的证明数据。固定 8 个主动连接时，Light Client 源码要求至少一半节点提供数据后才能确定区块过滤检查点。
-- Light Client 最新区块头的时间戳不能明显落后于当前时间。允许的偏差使用内部常量，不提供 YAML 配置。
-- 启动必需脚本的过滤进度已经覆盖 Fiber 启动查询需要的区块范围。
+Before Fiber starts, all of the following must hold:
 
-连接不到有效节点，或者区块头在 120 秒内没有准备完成时，本次启动失败。脚本历史扫描不受这 120 秒限制，应记录当前高度和目标高度。所需脚本尚未准备好时，不启动 Fiber，否则 Light Client 未同步完成引起的错误容易被误认为 Fiber 本身的链上状态。
+- Light Client's genesis block hash matches Fiber's chain configuration.
+- Light Client has obtained proof headers from at least `startup_min_peers` peers (default `4`, bounded `1..=max_outbound_peers`). With 8 outbound peers, Light Client requires at least half the peers to agree before advancing filter checkpoints.
+- Light Client's latest header timestamp is not excessively stale relative to wall-clock time (bounded by an internal constant, not configurable via YAML).
+- Filter scan progress for all startup-required scripts covers the range needed by Fiber's startup queries (subject to `startup_script_lag_tolerance`).
 
-## 8. 安全要求和错误处理
+If sufficient peers are not connected or headers do not become ready within 120 seconds, startup fails. Historical script scanning is not bound by the 120-second limit and continues reporting current and target heights. Fiber must not launch until required scripts are ready; otherwise sync-in-progress failures look like genuine on-chain errors.
 
-- RPC 服务固定绑定 `127.0.0.1:0`，不允许通过配置修改地址或端口。
-- 不通过 C API、日志以外的管理接口或 Light Client RPC 把该端口告诉外部程序。
-- 不接受浏览器跨域请求（CORS）、WebSocket 和订阅请求。限制请求体大小，并且只提供第 6 节列出的方法。
-- 默认拒绝 JSON-RPC 批量请求。限制 `limit` 的最大值，并检查分页 `cursor`。
-- CKB P2P 网络不监听端口、不公布地址，也不接受入站连接。
-- 用不同错误明确表示“不存在”（`not_found`）、“未同步完成”（`not_ready`）、“不支持”（`unsupported`）、“验证失败”（`verification_failed`）和“内部错误”（`internal`）。
-- 只有在 Light Client 的区块头和交易依赖都准备好以后，才执行 `send_transaction`。执行前仍要使用 Light Client 在本地验证交易。
-- 混合模式只允许第 6 节表中明确标出的请求访问完整节点。路由在执行请求前决定，不能因为本地处理报错、超时或没有数据而临时转发。
-- 纯 Light Client 模式不保留完整节点地址，任何请求都不能访问外部 CKB RPC。
-- `send_transaction` 走 Light Client 时，必须先逐个确认所有输入仍然可用且其脚本扫描已经完成，不能直接依赖 Light Client 的通用 `CellProvider`。
+## 8. Security Requirements and Error Handling
 
-## 9. 数据存储和依赖问题
+- Bind the local RPC server strictly to `127.0.0.1:0` with no YAML override for address or port.
+- Never expose that port through C APIs, management interfaces, or external endpoints (beyond local diagnostic logging).
+- Reject browser CORS requests, WebSockets, and subscriptions; bound request body sizes; expose only the allowlisted methods in Section 6.
+- Reject JSON-RPC batch requests by default; cap pagination `limit` and validate `cursor`.
+- CKB P2P binds no listening ports, advertises no public addresses, and accepts no inbound connections.
+- Distinguish errors clearly: `not_found`, `not_ready`, `unsupported`, `verification_failed`, `rpc_failed`, and `internal`.
+- Determine routing before executing each request; never fall back to an external RPC on local errors, timeouts, or missing data. External HTTP RPC is strictly confined to genesis verification and untracked peer funding input liveness in Section 6.3.
+- Cell contents from an external RPC must never reach Fiber, signers, or transaction validators—only standard `live`/`dead`/`unknown` states are read, and logs record host/status without leaking full URLs that might contain credentials/API keys.
 
-### 9.1 第一版的数据存储
+## 9. Storage and Dependency Considerations
 
-桌面端的第一个验证版本建议先使用 Light Client 的 RocksDB。这是当前默认的存储方式，也比较成熟。Light Client 和 Fiber 使用不同的数据目录，不共享数据库。
+### 9.1 Initial Desktop Storage
 
-### 9.2 SQLite 冲突
+Desktop validation builds default to Light Client's RocksDB backend (`rocksdb` + `disable-ckb-rpc`). Light Client and Fiber use separate subdirectories under `database_prefix` and never share a database.
 
-当前移动端 `fiber-ffi` 使用：
+### 9.2 SQLite Storage Support (Historical Conflict Resolved)
 
-- Fiber：`rusqlite 0.34` / `libsqlite3-sys 0.32`
-- Light Client：`rusqlite 0.32` / `libsqlite3-sys 0.30`
+Earlier versions of `ckb-light-client-lib` depended on `rusqlite 0.32` / `libsqlite3-sys 0.30`, conflicting on `links = "sqlite3"` with Fiber's `rusqlite 0.34` / `libsqlite3-sys 0.32`.
 
-同一个 `cdylib` 动态库不能同时链接两个不同版本的 `libsqlite3-sys`，因为两者都声明了 `links = "sqlite3"`。在不修改 Light Client 源码的前提下，有两种选择：
+The pinned `ckb-light-client-lib` commit in `Cargo.toml` (`7e4ebf23adcb6fd338f77940a76651ace119b191`) now uses `rusqlite 0.34`, matching Fiber's `rusqlite` / `libsqlite3-sys` versions. Both desktop and iOS/Android mobile builds can therefore enable SQLite across both Fiber and Light Client directly (the default `MOBILE_FEATURES` configuration in `Makefile` and tested in CI):
 
-1. Fiber 继续使用 SQLite，Light Client 改用 RocksDB。这种方法可以用来验证方案，但会增加安装包大小，也会让移动端编译更复杂。
-2. 把 Light Client 的 `rusqlite` 升级到与 Fiber 相同的版本。正式移动版建议使用这种方法，但需要修改 Light Client 源码，并把修改提交给 Light Client 项目，或者临时维护一份修改后的源码。
+```sh
+cargo check --locked --no-default-features --features sqlite,disable-ckb-rpc,light-client-sqlite
+```
 
-因此，桌面端验证版本可以在不修改 Fiber 和 Light Client 源码的情况下完成。如果要正式支持 iOS、Android 和 SQLite，就必须先统一依赖版本，否则无法完成编译。
+When you want Fiber to use SQLite while Light Client continues using portable RocksDB (used by `examples/c-demo` and `tools/fiber-demo-cli`), enable `sqlite,ckb-light-client-portable`. `build.rs` guards against enabling both RocksDB and SQLite Light Client backends together.
 
-## 10. 日志和运行指标
+## 10. Logging and Metrics
 
-至少要记录以下信息：
+Log at least the following information:
 
-- Light Client 已连接的节点数量、最新区块高度和时间戳。
-- 每个脚本的过滤进度。日志中只记录脚本哈希，避免泄露完整的钱包脚本。
-- RPC 方法、处理时间、结果类型和 `not-ready` 出现次数。
-- 区块头和交易请求的等待数量、成功数量、超时数量和 `not-found` 数量。
-- 本地 RPC 转换服务实际使用的本机地址。
+- Connected peer count, latest header height, and header timestamp.
+- Per-script scan progress (log script hashes only; never log sensitive full wallet scripts unnecessarily).
+- RPC method names, durations, outcome types, and `not-ready` counts.
+- Header and transaction fetch queue counts, successes, timeouts, and `not-found` counts.
+- Actual loopback address bound by the local RPC translation service.
+
+No separate logging server or metrics port is opened for Light Client. When metrics are enabled in `fiber-ffi`, add counters, gauges, and histograms to existing metrics; otherwise emit `tracing` events.
+
+## 11. Testing Strategy
+
+### 11.1 Unit Tests
 
-不为 Light Client 单独启动日志服务或 metrics 监听端口。`fiber-ffi` 已经启用 metrics 时，把必要的累计次数（counter）、当前数值（gauge）和分布统计（histogram）加入现有 metrics；未启用时保留 tracing 日志。
-
-## 11. 测试方法
-
-### 11.1 单元测试
-
-- 解析 CKB RPC 按位置传入的参数和可选参数。
-- 在 JSON 与编码后的交易、区块头之间转换。
-- 把 Light Client 交易状态转换为 CKB `tx_status`，并从对应区块头补上 `block_number`。
-- 计算 `get_tip_block_number`、`get_header_by_number` 和区块中位时间。
-- `get_live_cell` 正确区分 `live`、`dead` 和 `not-ready`。
-- `get_consensus` 返回启动 Light Client 时实际使用的共识参数。
-- `get_indexer_tip` 返回脚本扫描进度，而不是完整节点 indexer 的高度。
-- 混合模式中的 `get_epoch_by_number`、未完成脚本扫描的 `get_live_cell` 和 `send_transaction` 按固定规则处理；其他请求即使本地失败也不转发。
-- 纯 Light Client 模式没有完整节点地址，也没有任何转发路径。
-- 不重复注册相同脚本，并正确处理起始区块高度和同步状态。包含第 `N` 块时，验证注册高度为 `N - 1`。
-- `Exact` 查询可以动态注册完整脚本；`Prefix` 查询不能直接注册为 Light Client 脚本。
-- 收到对方加入的旧输入时，混合模式转发 `get_live_cell`，纯 Light Client 模式返回 `not-ready`。
-- `send_transaction` 走 Light Client 时检查每一个输入；任意输入的扫描未完成或已经花费时都不广播。
-- 主网和测试网不填写 `ckb_light_client` 配置也能生成完整的内部配置。
-- YAML 不能修改本机 RPC 地址、P2P 监听地址、连接数量和服务列表。
-- 本地 RPC 对未列出方法、CORS、WebSocket、订阅和批量请求明确拒绝。
-- P2P 配置没有监听地址、公开地址、UPnP、打洞和 bootnode 模式。
-- 底层网络协议只有 `Identify`、`Ping`、`Discovery`、`Feeler` 和 `DisconnectMessage`，CKB 数据协议只有 `LightClient`、`Filter`、`Sync` 和 `Relay`。
-
-### 11.2 与完整节点 RPC 对比测试
-
-用同一组请求分别访问 CKB 全节点 RPC 和本地 RPC 转换服务，然后比较 Fiber 会用到的字段和错误。对于编码后的二进制格式，应当解码后再比较 Molecule 对象。
-
-### 11.3 端到端测试
-
-先启动一条可控的 CKB 开发链，让 Light Client 通过 P2P 网络连接它。端到端测试分成两组。
-
-混合模式验证：
-
-1. Fiber 启动、Type ID 解析和资金 Cell 查询。
-2. 双方出资时，对方加入的旧输入能够通过固定的 `get_live_cell` 路由完成检查。
-3. `get_epoch_by_number` 只由完整节点处理，`get_indexer_tip` 只由 Light Client 处理。
-4. 除固定方法外，即使本地服务返回错误，也没有其他完整节点 HTTP RPC 请求。
-5. 交易发送、跟踪、确认、重组、通道开启、通道关闭和 watchtower 流程。
-
-纯 Light Client 模式阻止 `fiber-ffi` 访问该节点的 HTTP RPC 端口，然后验证：
-
-1. Fiber 启动和 Type ID 解析。
-2. 已在启动前注册并同步完成的资金脚本可以查询；调用 `get_epoch_by_number` 时明确返回 `unsupported`，不会伪造 epoch 数据。
-3. 对方临时加入尚未扫描的旧输入时明确返回 `not-ready`，不会误报 `dead`。
-4. 运行期间不存在任何外部 CKB HTTP RPC 请求。
-5. Light Client 不监听 CKB P2P 端口，只建立主动连接。
-6. 本地 RPC 不能调用第 6 节以外的方法。
-
-资金交易构建、双方出资和 watchtower 的纯 Light Client 流程，放到阶段 5 修改 Fiber 后再验收。
-
-## 12. 分阶段实施
-
-### 阶段 0：验证能否编译
-
-- 增加 Light Client 的可选依赖、`ckb-light-client` 和 `disable-ckb-rpc` 功能开关，但暂时不改启动流程。
-- 确认不传功能开关时仍使用现有的外部 CKB RPC。分别确认混合模式和纯 Light Client 模式能够编译。
-- 验证 Linux/macOS 编译。
-- 分别验证 Android 和 iOS 中的 RocksDB 编译，并记录安装包增加的大小。
-- 确认 `ckb-*` 依赖能否与 Fiber 使用相同版本。
-
-### 阶段 1：启动 Light Client 和本地 RPC 服务
-
-- 组装数据存储、共识和第 4.1 节列出的最小网络协议。
-- 使用只出站的 P2P 配置，确认没有启动公开地址、UPnP、打洞、WebSocket 和 bootnode 模式。
-- 实现只允许本机访问的 RPC 服务、运行状态检查和 `LocalCkbNodeHandle`。
-- 确认没有启动 `light-client-bin`、Light Client 自带 RPC、独立 metrics 和管理服务。
-- 实现可以直接转换的 RPC：`get_tip_header`、`get_tip_block_number`、`get_consensus`、`get_indexer_tip`、`get_cells` 和 `get_transactions`。
-- 实现混合模式的固定路由：`get_epoch_by_number` 发给完整节点，其他方法不得因为本地错误而回退。
-
-### 阶段 2：让 Fiber 使用本地转换服务启动
-
-- 实现返回二进制编码的 `get_header` 和 `get_transaction`。
-- 实现 `get_block_by_number(0)` 和 `get_tip_block_number`。
-- 在启动时注册必需脚本。
-- 在 `TypeIDResolver` 之前覆盖 `ckb_config.rpc_url`。
-- 先验证混合模式能够启动，再验证纯 Light Client 模式在不访问完整节点 RPC 时能够完成受限启动流程。
-
-### 阶段 3：资金交易和链上跟踪
-
-- 完成 `get_live_cell`、`send_transaction`，以及区块头和交易的 Light Client P2P 请求流程。
-- 混合模式对未完成脚本扫描的 `get_live_cell` 使用固定转发；`send_transaction` 第一版按第 6 节确定的策略处理。
-- 为纯 Light Client 模式实现广播前逐个检查输入的代码，但在修改 Fiber 的资金选择组件之前，不把完整资金交易流程列入这一阶段的验收范围。
-- 完成运行时脚本注册，并正确处理脚本尚未扫描到最新区块的情况。
-- 在混合模式测试构建、发送和确认资金交易。
-
-### 阶段 4：watchtower 和完整的 Fiber 流程
-
-- 实现 `get_header_by_number` 和 `get_block_median_time`。
-- 从 funding 脚本发现关闭交易，再注册交易输出中的完整 commitment 脚本；不能直接注册 Prefix 查询。
-- 测试 watchtower 查询、惩罚交易和分页查询。
-- 在混合模式完成通道开启、关闭和双方出资端到端测试。
-
-### 阶段 5：完整的纯 Light Client 模式和移动端
-
-- 修改 Fiber，优先使用 CKB SDK 的 `LightClientCellCollector`、`LightClientTransactionDependencyProvider` 和 `LightClientHeaderDepResolver`，不要再让 `DefaultCellCollector` 间接要求任意 epoch 数据。
-- 为脚本扫描增加明确的等待和重试流程，尤其是对方在 `TxUpdate` 中加入旧输入的情况。
-- 确认改用 Light Client 组件后 cellbase 成熟规则如何处理，并补充共识测试。
-- 完成纯 Light Client 模式的双方出资、通道关闭和 watchtower 验收。
-- 解决 SQLite 版本统一。
-- 验证 App 进入后台、网络切换和数据库恢复。
-- 支持单独停止每个 Light Client，以及在同一进程中重新启动。
-- 执行长时间同步、重组、断网和异常退出测试。
-
-## 13. 验收标准
-
-不能只根据“Fiber 能启动”判断功能已经完成。所有模式都必须满足：
-
-- 不传 Light Client 功能开关时，使用外部 CKB 全节点 RPC 的现有行为不变。
-- 使用内置 Light Client 时，Fiber 的 `rpc_url` 只指向本机 RPC 转换服务。
-- 主网和测试网不需要填写 Light Client YAML 配置；只有历史起始高度和自定义链 bootnodes 可以按第 3.2 节设置。
-- 未同步的数据不会被报告为“不存在”或 `dead`。
-- 遇到不支持的 CKB RPC 时明确报错，不会因为本地错误自动改用外部 RPC。
-- 本地 RPC 固定绑定本机随机端口，不提供 Light Client 通用 RPC、CORS、WebSocket、订阅和批量请求。
-- Light Client 不接受入站 CKB P2P 连接，只运行第 4.1 节列出的必要协议。
-- 没有启动 Light Client 命令行、公开 RPC、独立 metrics、管理接口和其他无关后台任务。
-- 调用 `fiber_stop` 后，本地 RPC 和 P2P 网络能按第 5.2 节说明的限制关闭。
-
-混合模式还必须满足：
-
-- 只有 `get_epoch_by_number`、未完成脚本扫描的 `get_live_cell`，以及第 6 节已经确定策略的 `send_transaction` 可以访问完整节点。
-- `get_indexer_tip` 和其他本地方法永远不转发。
-- 能完成双方出资、通道开启、链上确认、通道关闭和 watchtower 流程。
-- 测试能够记录并核对所有完整节点 RPC 请求，证明没有固定转发表以外的访问。
-
-纯 Light Client 第一版还必须满足：
-
-- 开启 `disable-ckb-rpc` 后不保留、也不访问完整节点 HTTP RPC 地址。
-- 关闭或阻止访问完整节点 HTTP RPC 后，Fiber 能启动，并能查询启动前已注册且同步完成的资金脚本。
-- `get_epoch_by_number` 返回 `unsupported`，不伪造 epoch 数据。使用 `DefaultCellCollector` 构建资金交易会失败，这是第一版已经确认的限制。
-- 遇到对方临时加入的旧输入或其他尚未完成脚本扫描的数据时返回 `not-ready`。第一版不把完整双方出资和全部 watchtower 流程列为验收条件。
-
-阶段 5 修改 Fiber 后，才把纯 Light Client 模式的资金交易构建、完整双方出资、通道关闭和 watchtower 流程加入验收条件。
-
-## 14. 主要风险和处理办法
-
-| 问题 | 可能带来的后果 | 第一版的处理办法 |
+- Parse positional and optional CKB RPC parameters.
+- Convert between JSON and Molecule-encoded transactions/headers.
+- Map Light Client transaction status into CKB `tx_status`, populating `block_number` from the corresponding header and omitting internal `u32::MAX` `tx_index` placeholders as `null`.
+- Compute `get_tip_block_number`, `get_header_by_number`, and block median time.
+- Return the exact `Consensus` used to initialize Light Client from `get_consensus`.
+- Verify `get_indexer_tip` reflects Light Client's slowest required-script scan height rather than a full-node tip.
+- Verify `get_epoch_by_number`, `get_live_cell`, and `send_transaction` stay locally routed, with only untracked peer funding inputs consulting an explicitly configured reference RPC.
+- Test `get_epoch_by_number` across exact epoch matches, conservative maturity fallback, future epochs (`null`), and unproven historical epochs (`not-ready`).
+- Test `get_live_cell` across `live`, `dead`, `unknown`, scan timeouts, replacement/omission of placeholder `tx_index` from full blocks, and `with_data` variants.
+- Test `send_transaction` for idempotent resubmission, in-flight input conflicts, spent inputs, missing dependencies, incomplete script coverage, and verification failure error codes.
+- Verify deduplicated script registration and `N - 1` start-height semantics when block `N` must be covered.
+- Verify unregistered `Exact` queries return `not-ready` without implicit dynamic registration, `Prefix` queries cannot be registered directly as Light Client scripts, and unknown or non-string `script_search_mode` values return `InvalidParams`.
+- Test peer-added old inputs: missing reference RPC returns `not-ready` for untracked scripts; configured RPC verifies matching genesis hash, consumes only `live`/`dead`, and confirms returned output/data always comes from Light Client.
+- Test security boundaries for external RPC edge cases: forged cells, fake `dead`, fake `live`, `unknown`, invalid status strings, timeouts, and wrong-chain responses.
+- Verify mainnet and testnet configs work with no `ckb_light_client` section.
+- Verify YAML cannot override local RPC address/port, P2P listen/public addresses, or protocol/service lists, and enforces bounded validation on `max_outbound_peers` (`1..=8`) and `startup_min_peers` (`1..=max_outbound_peers`).
+- Verify unlisted RPC methods, CORS, WebSockets, subscriptions, and batch requests are rejected.
+- Verify P2P config disables listen addresses, public addresses, UPnP, hole punching, and bootnode mode.
+- Verify underlying network protocols contain only `Identify`, `Ping`, `Discovery`, `Feeler`, and `DisconnectMessage`, and CKB protocols contain only `LightClient`, `Filter`, `Sync`, and `Relay`.
+
+### 11.2 Differential Tests vs. Full-Node RPC
+
+Send identical request suites to both a CKB full-node RPC and the local RPC translation service, comparing all Fiber-consumed fields and error semantics. Binary responses are decoded and compared as Molecule objects.
+
+### 11.3 End-to-End Tests
+
+Spin up a controlled CKB dev chain, connect Light Client over P2P, and verify:
+
+1. Fiber startup, `TypeIDResolver`, and funding cell queries.
+2. Dual-funded channel opens with an older peer input resolved via bounded liveness RPC while output/data comes from Light Client-verified transactions (covering `live`, spent, wrong chain, and RPC failures).
+3. `get_epoch_by_number` produces valid/conservative max mature height in CKB SDK; `get_indexer_tip` and `send_transaction` stay handled locally by Light Client.
+4. Setting Fiber's original `ckb.rpc_url` to an unreachable address does not affect embedded mode; HTTP requests only hit `peer_funding_liveness_rpc_url` for genesis check and `get_live_cell` on target inputs.
+5. Transaction send, tracking, confirmation, reorgs, channel open, channel close, and watchtower flows.
+6. Light Client opens no CKB P2P listening ports (outbound connections only).
+7. Local RPC rejects all methods outside Section 6.
+
+## 12. Phased Implementation
+
+### Phase 0: Build Integration
+
+- Add optional Light Client dependencies and the `disable-ckb-rpc` feature flag without altering startup flow yet.
+- Confirm builds without `disable-ckb-rpc` preserve existing external CKB RPC behavior, and builds with `disable-ckb-rpc` compile cleanly.
+- Verify Linux/macOS builds, mobile storage builds, and alignment of `ckb-*` crate versions with Fiber.
+
+### Phase 1: Start Light Client and Local RPC Server
+
+- Wire storage, consensus, and the minimal protocol set from Section 4.1.
+- Enforce outbound-only P2P configuration (no public addresses, UPnP, hole punching, WebSockets, or bootnode mode).
+- Implement localhost-only RPC server (`spawn_blocking` handlers), readiness checks, and `LocalCkbNodeHandle`.
+- Confirm `light-client-bin`, built-in LC RPC, standalone metrics, and admin interfaces are absent.
+- Implement direct translations (`get_tip_header`, `get_tip_block_number`, `get_consensus`, `get_indexer_tip`, `get_cells`, `get_transactions`) with strict fixed local routing.
+
+### Phase 2: Boot Fiber via Local Translation Service
+
+- Implement binary-encoded `get_header` and `get_transaction`, `get_block_by_number(0)`, and `get_tip_block_number`.
+- Pre-register required scripts at startup.
+- Override `ckb_config.rpc_url` before `TypeIDResolver`.
+- Verify embedded Light Client startup succeeds end-to-end.
+
+### Phase 3: Funding Transactions and On-Chain Tracking
+
+- Complete `get_live_cell`, `send_transaction`, and P2P remote fetch workflows.
+- Route `get_live_cell` via local UTXO index or bounded peer input liveness (Section 6.3), and `send_transaction` via local validation/queuing/relay (Section 6.4).
+- Implement controlled script tracking and handle `not-ready` during incomplete scans.
+- Test constructing, sending, and confirming funding transactions.
+
+### Phase 4: Watchtower and Full Fiber Flows
+
+- Implement `get_header_by_number` and `get_block_median_time`.
+- Discover closing transactions from funding scripts and register full commitment scripts from their outputs rather than `Prefix` scripts.
+- Test watchtower queries, penalty transactions, pagination, channel open/close, and dual-funded E2E flows.
+
+### Phase 5: Mobile Support and Stability
+
+- SQLite version unification (completed: pinned `ckb-light-client-lib` upgraded to `rusqlite 0.34`, enabling builds with `sqlite,disable-ckb-rpc,light-client-sqlite`).
+- Validate mobile app backgrounding, network transitions, and database recovery.
+- Support isolated instance shutdown and in-process restart once upstream Light Client supports per-instance stop signals.
+- Run long-duration sync, reorg, network-partition, and crash-recovery tests.
+
+## 13. Acceptance Criteria
+
+"Fiber starts" is not enough. All of the following must hold:
+
+- Without Light Client feature flags enabled, external CKB full-node RPC behavior is completely unchanged.
+- With embedded Light Client enabled, Fiber's `rpc_url` points solely to the local RPC translation service.
+- Mainnet/testnet single-funded runs and tracked scripts need zero extra config; dual-funded channels wishing to avoid rescanning peer scripts can set same-chain `peer_funding_liveness_rpc_url` per Section 3.2.
+- Unsynced local state is never misreported as non-existent or `dead`; external `unknown` conservatively rejects the input without corrupting local state.
+- Unsupported CKB RPCs fail explicitly and never fall back to external RPCs on local errors.
+- Local RPC binds only to a random loopback port and disallows generic LC RPCs, CORS, WebSockets, subscriptions, and batches.
+- Light Client accepts no inbound CKB P2P connections and enables only Section 4.1 protocols.
+- No Light Client CLI, public RPC, standalone metrics, management interface, or unrelated background tasks are launched.
+- Calling `fiber_stop` cleanly shuts down local RPC and P2P networking within Section 5.2's documented constraints.
+- Full-node HTTP RPC is contacted only for initial chain verification and peer funding input liveness; `get_epoch_by_number`, cell contents, CellDeps, tx verification, broadcast, and confirmation use only Light Client verified state or Light Client P2P.
+- `get_indexer_tip` and other local methods are never forwarded; `send_transaction` is never sent to an external HTTP RPC.
+- Dual-funded opens, on-chain confirmation, closes, and watchtower flows pass end-to-end.
+- Integration tests log and verify that full-node HTTP RPC receives only allowed genesis checks and `get_live_cell` calls.
+
+## 14. Key Risks and Mitigations
+
+| Risk | Impact | Mitigation |
 |---|---|---|
-| Fiber 使用的 CKB SDK 会间接调用源码中不明显的 RPC | 漏实现 `get_consensus`、`get_epoch_by_number` 或 `get_indexer_tip`，导致资金选择失败 | 以 CKB SDK 源码列出的调用为准建立 RPC 清单；升级 SDK 时重新核对 |
-| Light Client 不保存任意旧 epoch 所需的区块头 | 无法稳定实现 `get_epoch_by_number` | 混合模式固定发给完整节点；纯 Light Client 第一版限制流程，后续让 Fiber 改用 SDK 的 Light Client 组件 |
-| 对方在双方出资时临时加入旧 Cell | 相关脚本无法在 Fiber 的 10 秒超时内扫描完成 | 混合模式固定转发该 `get_live_cell`；纯 Light Client 返回 `not-ready`，后续在 Fiber 增加等待和重试 |
-| 新脚本扫描旧区块的时间超过 Fiber RPC 的 10 秒限制 | 查询失败，或者把未同步误判为空结果 | 在启动时提前注册已知脚本。未同步完成时返回 `not-ready`，不返回空结果 |
-| `get_live_cell` 不能直接判断 Cell 是否已花费 | 可能使用已经花费的 Cell | 使用已同步完成的脚本 UTXO 索引判断 `live` 或 `dead`。无法确定时返回 `not-ready` |
-| Fiber 会使用 Prefix 查询，但 Light Client 只接受完整脚本 | 直接注册前缀会漏掉 Cell 或交易 | 从 Fiber 本地数据、funding 交易和关闭交易输出中取得完整脚本，再逐个注册 |
-| 脚本注册高度含义理解错误 | 把产生 Cell 的第 `N` 块跳过去 | 需要处理第 `N` 块时注册 `N - 1`，并用包含第 `N` 块的测试确认 |
-| Light Client 的交易发送成功不等于完整节点交易池已经接收 | Fiber 日志和后续判断可能过早认为交易已被节点接受 | 混合模式第一版固定发给完整节点；纯 Light Client 明确返回含义，并依赖交易跟踪确认广播结果 |
-| Light Client 的通用 `CellProvider` 会把已找到的输入暂时视为可用 | 可能验证并广播花费已使用 Cell 的交易 | 调用 Light Client 发送前，使用已同步的 UTXO 索引逐个检查全部输入 |
-| 混合模式转发的数据没有经过 Light Client 验证 | 仍然需要信任完整节点返回的 epoch 和 Cell 状态 | 在使用说明中明确这一信任范围；需要完全去掉这项信任时，按阶段 5 修改 Fiber |
-| Light Client 使用全局停止信号 | FFI 同时运行多个 Light Client 或重启 Light Client 时可能失败 | 第一版限制每个进程只运行一个 Light Client。后续让 Light Client 支持单个实例的停止信号 |
-| SQLite `links` 版本冲突 | iOS 和 Android 版无法完成链接 | 验证版本中让 Light Client 使用 RocksDB，正式版统一 `rusqlite` 版本 |
-| Light Client RPC 与全节点 RPC 的参数或返回格式不同 | Fiber SDK 无法解析返回数据 | 按 Fiber 实际使用的格式实现本地 RPC，并通过第 11.2 节的对比测试确认结果 |
-| Light Client 不会保存任意高度的完整区块 | 无法实现全部 CKB RPC | 只实现 Fiber 用到的方法。第一版的 `get_block_by_number` 只支持创世块 |
-| 直接照搬 `light-client-bin` 的完整配置和服务 | 增加监听端口、资源占用和不需要维护的功能 | 只组装第 4 节列出的对象和协议，并测试没有启动其他服务 |
+| CKB SDK inside Fiber calls non-obvious indirect RPCs | Missing `get_consensus`, `get_epoch_by_number`, or `get_indexer_tip` breaks coin selection | Inventory RPCs from CKB SDK source and re-verify on SDK upgrades |
+| Light Client does not retain arbitrary historical epoch headers | Cannot answer generic arbitrary `get_epoch_by_number` | Return conservative locally provable maturity view for SDK maturity queries; exact match when proven header exists; `not-ready` otherwise |
+| Peer attaches an old cell during dual-funded opens | Untracked script cannot rescan history within Fiber's 10s RPC timeout | Optional same-chain full-node RPC for `live`/`dead` only while keeping Light Client verification for cell contents; `not-ready` if unconfigured |
+| Peer liveness RPC lies or becomes unavailable | Valid channel rejected or spent input temporarily reaches local checks | Confined to semi-trusted liveness hint: cell content ignored, wrong-chain/error/timeout rejected, never used for CellDeps; full nodes and Light Client enforce final validity |
+| Historical scan for a new script exceeds 10s RPC limit | Timeouts or false empty results during reads | Pre-register known scripts at startup; return `not-ready` while incomplete rather than empty results |
+| Generic `CellProvider` treats stored historical outputs as live | Spent cells risk passing naive checks | Restrict `get_live_cell` to configured/controlled script coverage checked via UTXO filter index; reads never register historical scripts implicitly |
+| Fiber uses `Prefix` queries while Light Client requires exact scripts | Registering prefixes drops cells/txs | Extract full scripts from local Fiber storage, funding txs, and force-close outputs before registering |
+| Off-by-one confusion in script start block height | Skipping block `N` that created the cell | Register `N - 1` whenever block `N` must be included, covered by unit tests |
+| `send_transaction` success does not mean peer mempool acceptance | Fiber assumes remote mempool accepted the tx | Define success strictly as locally verified and enqueued for broadcast; rely on existing `get_transaction` polling and retries |
+| Generic `CellProvider` during tx validation ignores spent status | Spent inputs might pass Script VM checks | Pre-check all inputs before validation: UTXO index for tracked scripts, bounded reference for untracked inputs; CellDeps require local coverage or genesis-pinned secp256k1 dep-group |
+| Light Client relies on a global stop signal | Multi-instance or in-process restarts fail | Restrict to one instance per process initially; pursue per-instance stop tokens upstream later |
+| SQLite `links` version conflict | iOS/Android failed to link when Fiber used `rusqlite 0.34` and LC used `0.32` | Resolved: pinned `ckb-light-client-lib` rev `7e4ebf23...` uses `rusqlite 0.34`, enabling `light-client-sqlite` on desktop and mobile; `build.rs` guards against mixed backends |
+| RPC schema differences between Light Client and full nodes | Fiber SDK fails deserialization | Implement full-node-compatible shapes and verify with differential tests (Section 11.2) |
+| Light Client does not store arbitrary full blocks | Cannot serve arbitrary full-block RPCs | Implement only Fiber-used methods (`get_block_by_number` supports genesis block `0` only) |
+| Copying full `light-client-bin` setup | Exposes extra ports, overhead, and maintenance burden | Wire only Section 4 objects/protocols and test absence of extra services |
 
-## 15. 建议先完成的版本
+## 15. Baseline Scope & Evolution
 
-建议先完成桌面端混合模式。这个版本不修改 Fiber，可以先验证 Light Client 能承担大部分链上查询，同时把不能可靠处理的方法限制在很小且可以核对的范围内：
+Desktop validation with RocksDB established the core architecture without modifying Fiber, keeping non-local interactions tightly bounded and auditable:
 
-- Linux/macOS。
-- Light Client 使用 RocksDB。
-- 主网和测试网不需要单独的 Light Client 配置。
-- CKB P2P 只建立主动连接，不监听端口；本地 RPC 只提供 Fiber 必需的方法。
-- 每个进程只运行一个 Light Client，停止后不保证能够在同一进程内重启。
-- Light Client 处理本地能够可靠回答的 RPC；`get_epoch_by_number`、未完成脚本扫描的 `get_live_cell` 和第一版的 `send_transaction` 按固定规则发给完整节点。
-- 支持 Fiber 启动、Type ID 解析、双方出资、资金交易的构建、发送和跟踪，以及 watchtower 的主要流程。
-- 测试记录全部完整节点 RPC 请求，确认不存在错误回退和固定转发表以外的调用。
-- 移动端 SQLite 支持放到后续版本。
+- Linux/macOS initial desktop target using Light Client RocksDB (`disable-ckb-rpc`).
+- Optional same-chain peer funding liveness reference on mainnet/testnet for dual-funded old inputs.
+- Outbound-only CKB P2P and minimal Fiber-only local RPC gateway.
+- Single Light Client instance per process (no in-process restart guarantee until upstream stop-token refactoring).
+- Full coverage of Fiber startup, Type ID resolution, dual-funding, funding tx lifecycle, and core watchtower flows.
+- Verified that external HTTP RPC sees only allowed liveness queries with no generic error fallback.
+- Mobile SQLite builds (`iOS` and `Android`) are now supported and tested in CI using `MOBILE_FEATURES ?= sqlite,disable-ckb-rpc,light-client-sqlite`.
 
-混合模式稳定后，再做纯 Light Client 验证版本。第一步只验证启动、同步和已知脚本查询；资金交易构建、完整双方出资和 watchtower 需要按阶段 5 修改 Fiber。
+## 16. Reference Source Locations
 
-这样可以分别回答两个问题：Light Client 现在能替代多少 RPC，以及为了完全去掉完整节点 HTTP RPC，还需要修改 Fiber 的哪些地方。
-
-## 16. 后续改造可参考的源码
-
-下面列出制定本方案时核对过的实现。路径都相对于对应仓库根目录。后续动手前应再次确认当前依赖版本，尤其是 Fiber 升级 `ckb-sdk` 以后。
+Paths below are relative to each respective repository root as verified during design. Re-check exact call sites whenever Fiber, CKB SDK, or Light Client versions are bumped.
 
 ### 16.1 Fiber
 
-| 文件 | 可参考的实现 |
+| File | Relevant Implementation |
 |---|---|
-| `crates/fiber-lib/src/ckb/client.rs` | `CkbChainClient` 的 RPC 封装，以及交易、区块头的 JSON 和二进制返回格式 |
-| `crates/fiber-lib/src/ckb/config.rs` | CKB RPC 客户端创建方式和 10 秒请求超时 |
-| `crates/fiber-lib/src/ckb/funding/funding_tx.rs` | `DefaultCellCollector` 的使用、创世块和链头查询，以及收到对方输入后逐个调用 `get_live_cell` 的流程 |
-| `crates/fiber-lib/src/ckb/actor.rs` | `send_transaction` 成功后的处理；当前日志把 RPC 成功理解为完整节点已经接收交易 |
-| `crates/fiber-lib/src/ckb/tx_tracing_actor.rs` | 使用 `get_tip_header` 和 `get_transaction` 跟踪交易的流程 |
-| `crates/fiber-lib/src/fiber/network.rs` | 使用 `SearchMode::Prefix` 查询承诺交易相关 Cell 的位置 |
-| `crates/fiber-lib/src/watchtower/actor.rs` | watchtower 使用 `get_tip_header`、`get_block_median_time`、`get_cells`、`get_transactions`、`get_header_by_number`，以及读取交易状态 `block_number` 的位置 |
+| `crates/fiber-lib/src/ckb/client.rs` | `CkbChainClient` RPC wrappers and JSON/binary tx/header formats |
+| `crates/fiber-lib/src/ckb/config.rs` | CKB RPC client construction and 10s request timeout |
+| `crates/fiber-lib/src/ckb/funding/funding_tx.rs` | `DefaultCellCollector`, genesis/tip queries, and per-input `get_live_cell` checks on peer funding inputs |
+| `crates/fiber-lib/src/ckb/actor.rs` | Post-`send_transaction` handling and periodic retries (local queue success in LC mode) |
+| `crates/fiber-lib/src/ckb/tx_tracing_actor.rs` | Transaction tracking using `get_tip_header` and `get_transaction` |
+| `crates/fiber-lib/src/fiber/network.rs` | `SearchMode::Prefix` commitment cell queries |
+| `crates/fiber-lib/src/watchtower/actor.rs` | Watchtower usage of `get_tip_header`, `get_block_median_time`, `get_cells`, `get_transactions`, `get_header_by_number`, and `tx_status.block_number` |
 
 ### 16.2 CKB SDK 5.1.0
 
-Fiber 当前锁定的版本是 `ckb-sdk 5.1.0`。可以在 Cargo 下载目录中的该版本源码查看下列实现：
+Fiber pins `ckb-sdk 5.1.0`. Relevant modules in the Cargo source cache:
 
-| 文件 | 可参考的实现 |
+| File | Relevant Implementation |
 |---|---|
-| `src/traits/default_impls.rs` | `DefaultCellCollector` 和 `DefaultTransactionDependencyProvider`。这里可以看到资金选择间接使用的 CKB RPC |
-| `src/util.rs` | `get_max_mature_number_async`。它会读取 `Consensus`、链头和 epoch，用来计算 cellbase 成熟高度 |
-| `src/traits/light_client_impls.rs` | `LightClientCellCollector`、`LightClientTransactionDependencyProvider` 和 `LightClientHeaderDepResolver`。阶段 5 修改 Fiber 时优先参考这些类型 |
-| `src/rpc/ckb.rs` | CKB RPC 参数、`verbosity` 和返回类型定义，可用于核对本地转换服务的兼容格式 |
+| `src/traits/default_impls.rs` | `DefaultCellCollector` and `DefaultTransactionDependencyProvider` showing indirect CKB RPCs |
+| `src/util.rs` | `get_max_mature_number_async` reading `Consensus`, tip header, and epoch for cellbase maturity |
+| `src/traits/light_client_impls.rs` | `LightClientCellCollector`, `LightClientTransactionDependencyProvider`, and `LightClientHeaderDepResolver` (candidate upstream abstractions for future Fiber refactors) |
+| `src/rpc/ckb.rs` | CKB RPC request parameters, `verbosity`, and return type schemas |
 
-`LightClientCellCollector` 当前没有按完整节点方式计算 cellbase 成熟高度。改用它之前必须先确定 Fiber 是否可能选择 cellbase Cell，并补充相应测试，不能直接把结果当成与 `DefaultCellCollector` 完全相同。
+Note that `LightClientCellCollector` does not compute cellbase maturity identically to a full node; adopting it inside Fiber in a future phase requires verifying whether cellbase cells can be selected and adding tests accordingly.
 
 ### 16.3 CKB Light Client
 
-| 文件 | 可参考的实现 |
+| File | Relevant Implementation |
 |---|---|
-| `light-client-bin/src/rpc.rs` | Light Client 当前实际公开的 RPC、参数和返回值。可复用转换代码，但不要照搬全部公开方法 |
-| `light-client-lib/src/service/impls.rs` | `LightClientService`、`LightClientChainService`、远程获取区块头和交易，以及交易本地验证和加入待广播队列的实现 |
-| `light-client-lib/src/service/types.rs` | `TransactionWithStatus` 等返回类型；交易状态本身没有 Fiber watchtower 需要的 `block_number` |
-| `light-client-lib/src/storage/storage_trait.rs` | 脚本状态、脚本扫描进度、UTXO 索引和脚本注册高度的处理。这里可以确认 `ScriptStatus.block_number` 是已经处理的高度 |
-| `light-client-lib/src/storage/db/native.rs` | 交易验证使用的 `CellProvider`。当前实现找到产生 Cell 的交易后会把 Cell 交给验证器，不能代替 UTXO 花费状态检查 |
-| `light-client-lib/src/protocols/mod.rs` | `LAST_N_BLOCKS = 100`，即 Light Client 固定保留的最近已证明区块头数量。它不足以回答 `DefaultCellCollector` 所需的旧 epoch 查询 |
+| `light-client-bin/src/rpc.rs` | Reference parameter and return conversions used by `ckb-light-client` |
+| `light-client-lib/src/service/impls.rs` | `LightClientService`, `LightClientChainService`, remote header/tx fetches, and local verification/queuing |
+| `light-client-lib/src/service/types.rs` | `TransactionWithStatus` and other return structs (lacks `block_number` required by Fiber watchtower) |
+| `light-client-lib/src/storage/storage_trait.rs` | Script status, scan progress, UTXO index, and start block height (`ScriptStatus.block_number` = processed height) |
+| `light-client-lib/src/storage/db/native.rs` | `CellProvider` used during verification (resolves creating tx outputs; cannot substitute for spent-state checks) |
+| `light-client-lib/src/protocols/mod.rs` | `LAST_N_BLOCKS = 100` constant bounding recently retained proven headers |
 
-### 16.4 CKB 区块过滤器
+### 16.4 CKB Block Filters
 
-`ckb-types/src/utilities/block_filter.rs` 中的 `build_filter_data` 会把交易输入引用 Cell 的 lock 和 type 脚本哈希，以及交易输出脚本哈希加入区块过滤数据。后续实现可以利用这一点：先注册 funding 脚本发现关闭交易，再从关闭交易输出中取得并注册完整的 commitment 脚本。
+`build_filter_data` in `ckb-types/src/utilities/block_filter.rs` indexes both input lock/type script hashes and output script hashes. Thus registering funding scripts captures closing transactions, from whose outputs exact commitment scripts can be extracted and registered.
 
-这些实现只能作为当前版本的依据。升级 Fiber、CKB SDK 或 Light Client 后，需要重新检查 RPC 调用、脚本进度含义、交易状态字段和发送交易的返回含义。
+These locations reflect the current pinned dependencies and should be re-verified after any upgrade to Fiber, CKB SDK, or CKB Light Client.

@@ -1,22 +1,27 @@
 # CKB Light Client E2E smoke harness
 
 This temporary harness follows Fiber's existing `tests/deploy` and `tests/nodes`
-E2E layout. It copies those fixtures into a temporary directory, initializes and
-starts the same CKB dev chain, discovers the node's real P2P peer ID, adds a
-custom-chain `ckb_light_client.bootnodes` entry, and exercises the shared library
-through the public C ABI:
+E2E layout. It copies those fixtures into a temporary directory, initializes the
+same CKB dev chain, starts four isolated CKB peers, discovers their real P2P peer
+IDs, adds the custom-chain `ckb_light_client.bootnodes` entries, and exercises the
+shared library through the public C ABI:
 
 ```text
-fiber_start -> fiber_node_info -> fiber_stop
+fiber_ckb_funding_address -> fiber_ckb_discover_history_start_block ->
+fiber_prepare_ckb_with_history_start_block -> callback -> fiber_start -> fiber_node_info ->
+fiber_ckb_readiness -> fiber_ckb_balance -> fiber_stop
 ```
 
 The Fiber checkout is never modified. Its fixtures are copied before the
-initialization scripts run.
+initialization scripts run. The primary dev peer generates one delayed block
+during startup so the Light Client can prove a state transition beyond its
+initial stored tip and advance script filtering against a stable tip.
 
-The harness builds the `ckb-light-client-portable` feature. The RC1 Light Client
-dependency does not expose its RocksDB `portable` feature, so `fiber-ffi`
-provides this feature-unification shim to keep E2E/CI binaries from depending on
-the build host's AVX2/BMI instruction set.
+The harness builds the `ckb-light-client-portable` helper feature, which enables
+the public `disable-ckb-rpc` feature. The RC1 Light Client dependency does not
+expose its RocksDB `portable` feature, so `fiber-ffi` provides this
+feature-unification shim to keep E2E/CI binaries from depending on the build
+host's AVX2/BMI instruction set.
 
 ## Prerequisites
 
@@ -29,29 +34,38 @@ the build host's AVX2/BMI instruction set.
 Check the prerequisites without starting anything:
 
 ```sh
-make e2e-light-client-check
+make -C tests/e2e light-client-check
 ```
 
-Run the smoke test:
+Run all E2E tests through the repository-level entry point:
 
 ```sh
-make e2e-light-client
+make test-e2e
+```
+
+Run only the Light Client smoke test through the detailed E2E Makefile:
+
+```sh
+make -C tests/e2e light-client
 ```
 
 Use a different Fiber checkout or keep logs and generated state:
 
 ```sh
-FIBER_SOURCE_DIR=/path/to/fiber KEEP_E2E_WORKDIR=1 make e2e-light-client
+FIBER_SOURCE_DIR=/path/to/fiber KEEP_E2E_WORKDIR=1 make test-e2e
 ```
 
 ## Current boundary
 
-At the moment the embedded Light Client runtime and local RPC gateway have not
-been wired into `start_node`. This harness therefore validates the feature build,
-custom-chain configuration, real bootnode discovery, the Fiber dev-chain fixture,
-and the FFI lifecycle. It does **not** yet prove that Fiber's CKB reads go through
-the Light Client.
+The harness now asserts that the embedded Light Client obtains data from four
+peers, scans every startup-required script to its verified tip, starts the local
+loopback RPC gateway, and rewrites Fiber's in-memory CKB RPC URL before Fiber
+starts. The harness now also proves that `fiber_start` can take over the
+already-running Light Client prepared by the asynchronous C ABI. The generated
+Fiber configuration deliberately points its legacy
+`ckb.rpc_url` at the unreachable `127.0.0.1:1`, so a successful run also proves
+startup has no full-node HTTP RPC dependency. It checks the complete public C
+ABI start/info/stop lifecycle.
 
-Once the runtime is connected, extend this harness to start four CKB peers and
-add assertions for header readiness, script scanning, RPC routing, reorgs, and
-zero Full Node HTTP access in `disable-ckb-rpc` mode.
+This remains a startup smoke test. Follow-up E2E coverage is still needed for
+per-method RPC result comparisons, reorgs, and channel funding/closing.

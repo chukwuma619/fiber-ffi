@@ -6,6 +6,7 @@ import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
@@ -60,11 +61,53 @@ public final class FiberRuntime {
     };
     private static final SecureRandom SECURE_RANDOM = new SecureRandom();
     private static final List<NativeEventListener> nativeEventListeners = new CopyOnWriteArrayList<>();
+    private static final List<CkbPrepareListener> ckbPrepareListeners = new CopyOnWriteArrayList<>();
     private static boolean running;
+    private static boolean ckbPreparing;
+    private static boolean ckbReady;
     private static boolean nativeLibrariesLoaded;
     private static String nativeLoadError;
 
     private FiberRuntime() {
+    }
+
+    public static synchronized String prepareCkb(Context context) {
+        String loadError = ensureNativeLibrariesLoaded();
+        if (loadError != null) {
+            return loadError;
+        }
+        if (running) {
+            return "CKB preparation skipped: Fiber is already running";
+        }
+        if (ckbPreparing) {
+            return "CKB preparation already in progress";
+        }
+
+        try {
+            File configFile = ensureConfigFile(context.getApplicationContext());
+            File dataDir = new File(context.getFilesDir(), "fiber-data");
+            if (!dataDir.exists() && !dataDir.mkdirs()) {
+                return "CKB preparation failed: cannot create data directory";
+            }
+            if (!hasCkbKey(context)) {
+                return "CKB preparation failed: CKB private key is not set";
+            }
+
+            ckbPreparing = true;
+            ckbReady = false;
+            String result = nativePrepareCkb(
+                    configFile.getAbsolutePath(),
+                    dataDir.getAbsolutePath(),
+                    "info"
+            );
+            if (!result.equals("CKB preparation started")) {
+                ckbPreparing = false;
+            }
+            return result;
+        } catch (IOException exception) {
+            ckbPreparing = false;
+            return "CKB preparation failed: " + exception.getMessage();
+        }
     }
 
     public static synchronized String start(Context context) {
@@ -89,6 +132,9 @@ public final class FiberRuntime {
                     "info"
             );
             running = result.startsWith("Fiber started") || result.equals("Fiber already running");
+            if (running) {
+                ckbReady = false;
+            }
             return result;
         } catch (IOException exception) {
             return "Fiber start failed: " + exception.getMessage();
@@ -103,6 +149,7 @@ public final class FiberRuntime {
 
         String result = nativeStop();
         running = false;
+        ckbReady = false;
         return result;
     }
 
@@ -203,6 +250,14 @@ public final class FiberRuntime {
         return running;
     }
 
+    public static synchronized boolean isCkbPreparing() {
+        return ckbPreparing;
+    }
+
+    public static synchronized boolean isCkbReady() {
+        return ckbReady;
+    }
+
     public static boolean hasCkbKey(Context context) {
         return getCkbKeyFile(context.getApplicationContext()).exists()
                 && getSavedPubkeyHash(context.getApplicationContext()) != null;
@@ -229,6 +284,9 @@ public final class FiberRuntime {
         }
         try (FileOutputStream output = new FileOutputStream(keyFile)) {
             output.write((normalizedKey + "\n").getBytes(StandardCharsets.US_ASCII));
+        }
+        synchronized (FiberRuntime.class) {
+            ckbReady = false;
         }
 
         context.getApplicationContext()
@@ -262,6 +320,14 @@ public final class FiberRuntime {
 
     public static void removeNativeEventListener(NativeEventListener listener) {
         nativeEventListeners.remove(listener);
+    }
+
+    public static void addCkbPrepareListener(CkbPrepareListener listener) {
+        ckbPrepareListeners.add(listener);
+    }
+
+    public static void removeCkbPrepareListener(CkbPrepareListener listener) {
+        ckbPrepareListeners.remove(listener);
     }
 
     private static File ensureConfigFile(Context context) throws IOException {
@@ -340,12 +406,17 @@ public final class FiberRuntime {
         BigInteger total = BigInteger.ZERO;
         String cursor = null;
         do {
+            JSONObject filter = new JSONObject()
+                    .put("script_len_range", new JSONArray().put("0x0").put("0x1"))
+                    .put("output_data_len_range", new JSONArray().put("0x0").put("0x1"));
             JSONObject searchKey = new JSONObject()
                     .put("script", new JSONObject()
                             .put("code_hash", SECP256K1_LOCK_CODE_HASH)
                             .put("hash_type", "type")
                             .put("args", pubkeyHash))
-                    .put("script_type", "lock");
+                    .put("script_type", "lock")
+                    .put("script_search_mode", "exact")
+                    .put("filter", filter);
             JSONArray params = new JSONArray()
                     .put(searchKey)
                     .put("asc")
@@ -370,9 +441,11 @@ public final class FiberRuntime {
                     total = total.add(hexQuantityToBigInteger(output.getString("capacity")));
                 }
             }
-            cursor = result.optString("last_cursor", null);
-            if (objects == null || objects.length() == 0) {
+            String nextCursor = result.optString("last_cursor", null);
+            if (objects == null || objects.length() < 100 || nextCursor == null || nextCursor.isEmpty()) {
                 cursor = null;
+            } else {
+                cursor = nextCursor;
             }
         } while (cursor != null);
         return total;
@@ -396,12 +469,12 @@ public final class FiberRuntime {
                 throw new IOException("empty CKB RPC response");
             }
             byte[] buffer = new byte[8192];
-            StringBuilder response = new StringBuilder();
+            ByteArrayOutputStream responseBytes = new ByteArrayOutputStream();
             int read;
             while ((read = input.read(buffer)) != -1) {
-                response.append(new String(buffer, 0, read, StandardCharsets.UTF_8));
+                responseBytes.write(buffer, 0, read);
             }
-            return new JSONObject(response.toString());
+            return new JSONObject(new String(responseBytes.toByteArray(), StandardCharsets.UTF_8));
         } finally {
             connection.disconnect();
         }
@@ -605,6 +678,25 @@ public final class FiberRuntime {
         }
     }
 
+    private static synchronized void onCkbPrepared(int status, String resultJson) {
+        boolean ready = false;
+        boolean failed = status != 0;
+        try {
+            JSONObject result = new JSONObject(resultJson);
+            ready = result.optBoolean("ready", false);
+            failed = failed || "failed".equals(result.optString("status"));
+        } catch (JSONException ignored) {
+            failed = true;
+        }
+        if (ready || failed) {
+            ckbPreparing = false;
+            ckbReady = status == 0 && ready;
+        }
+        for (CkbPrepareListener listener : ckbPrepareListeners) {
+            listener.onCkbPrepared(status, resultJson);
+        }
+    }
+
     private static NativeResult fromNativeCall(String value) {
         NativeResult result = NativeResult.fromPrefixed(value);
         if (!result.success && result.error != null && result.error.contains("node is not running")) {
@@ -632,6 +724,8 @@ public final class FiberRuntime {
         }
     }
 
+    private static native String nativePrepareCkb(String configPath, String databasePrefix, String logLevel);
+
     private static native String nativeStart(String configPath, String databasePrefix, String logLevel);
 
     private static native String nativeStop();
@@ -654,6 +748,10 @@ public final class FiberRuntime {
 
     public interface NativeEventListener {
         void onNativeEvent(String eventJson);
+    }
+
+    public interface CkbPrepareListener {
+        void onCkbPrepared(int status, String resultJson);
     }
 
     public static final class CkbAccount {

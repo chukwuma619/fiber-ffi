@@ -58,6 +58,51 @@ std::string prefixed_result(FiberFfiStatus status, const std::string &value, con
     return "ERROR\n" + result_message(action, status);
 }
 
+class JniUtfString {
+public:
+    JniUtfString(JNIEnv *env, jstring value)
+            : env_(env), value_(value), chars_(nullptr) {
+        if (env_ != nullptr && value_ != nullptr) {
+            chars_ = env_->GetStringUTFChars(value_, nullptr);
+        }
+    }
+
+    ~JniUtfString() {
+        if (env_ != nullptr && value_ != nullptr && chars_ != nullptr) {
+            env_->ReleaseStringUTFChars(value_, chars_);
+        }
+    }
+
+    JniUtfString(const JniUtfString &) = delete;
+    JniUtfString &operator=(const JniUtfString &) = delete;
+
+    const char *c_str() const {
+        return chars_;
+    }
+
+    bool valid_or_null() const {
+        return value_ == nullptr || chars_ != nullptr;
+    }
+
+    bool is_present() const {
+        return value_ != nullptr && chars_ != nullptr;
+    }
+
+private:
+    JNIEnv *env_;
+    jstring value_;
+    const char *chars_;
+};
+
+bool clear_pending_exception(JNIEnv *env) {
+    if (env != nullptr && env->ExceptionCheck()) {
+        env->ExceptionDescribe();
+        env->ExceptionClear();
+        return true;
+    }
+    return false;
+}
+
 bool parse_fiber_u128_hex(const char *text, FiberU128 *out) {
     if (text == nullptr || out == nullptr) {
         return false;
@@ -119,10 +164,53 @@ void emit_native_event(const char *event_json, void *) {
             "onNativeEvent",
             "(Ljava/lang/String;)V"
     );
-    if (method != nullptr) {
+    if (!clear_pending_exception(env) && method != nullptr) {
         jstring event = env->NewStringUTF(event_json);
-        env->CallStaticVoidMethod(fiber_runtime_class, method, event);
-        env->DeleteLocalRef(event);
+        if (!clear_pending_exception(env) && event != nullptr) {
+            env->CallStaticVoidMethod(fiber_runtime_class, method, event);
+            clear_pending_exception(env);
+        }
+        if (event != nullptr) {
+            env->DeleteLocalRef(event);
+        }
+    }
+
+    if (attached) {
+        java_vm->DetachCurrentThread();
+    }
+}
+
+void emit_ckb_prepare_completion(FiberFfiStatus status, const char *result_json, void *) {
+    if (java_vm == nullptr || fiber_runtime_class == nullptr || result_json == nullptr) {
+        return;
+    }
+
+    JNIEnv *env = nullptr;
+    bool attached = false;
+    jint env_result = java_vm->GetEnv(reinterpret_cast<void **>(&env), JNI_VERSION_1_6);
+    if (env_result == JNI_EDETACHED) {
+        if (java_vm->AttachCurrentThread(&env, nullptr) != JNI_OK) {
+            return;
+        }
+        attached = true;
+    } else if (env_result != JNI_OK) {
+        return;
+    }
+
+    jmethodID method = env->GetStaticMethodID(
+            fiber_runtime_class,
+            "onCkbPrepared",
+            "(ILjava/lang/String;)V"
+    );
+    if (!clear_pending_exception(env) && method != nullptr) {
+        jstring result = env->NewStringUTF(result_json);
+        if (!clear_pending_exception(env) && result != nullptr) {
+            env->CallStaticVoidMethod(fiber_runtime_class, method, static_cast<jint>(status), result);
+            clear_pending_exception(env);
+        }
+        if (result != nullptr) {
+            env->DeleteLocalRef(result);
+        }
     }
 
     if (attached) {
@@ -133,18 +221,51 @@ void emit_native_event(const char *event_json, void *) {
 
 JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *) {
     java_vm = vm;
+    setenv("FIBER_SECRET_KEY_PASSWORD", "fiber-demo-secret-key-password", 0);
     JNIEnv *env = nullptr;
     if (vm->GetEnv(reinterpret_cast<void **>(&env), JNI_VERSION_1_6) != JNI_OK) {
         return JNI_ERR;
     }
 
     jclass local_class = env->FindClass("com/example/fiberdemo/FiberRuntime");
-    if (local_class == nullptr) {
+    if (clear_pending_exception(env) || local_class == nullptr) {
         return JNI_ERR;
     }
     fiber_runtime_class = reinterpret_cast<jclass>(env->NewGlobalRef(local_class));
     env->DeleteLocalRef(local_class);
     return JNI_VERSION_1_6;
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_example_fiberdemo_FiberRuntime_nativePrepareCkb(
+        JNIEnv *env,
+        jclass,
+        jstring config_path,
+        jstring database_prefix,
+        jstring log_level) {
+    JniUtfString config_path_chars(env, config_path);
+    JniUtfString database_prefix_chars(env, database_prefix);
+    JniUtfString log_level_chars(env, log_level);
+    if (!config_path_chars.is_present() || !database_prefix_chars.valid_or_null() ||
+        !log_level_chars.valid_or_null()) {
+        return to_java_string(env, "Fiber prepare CKB failed: invalid string argument");
+    }
+
+    FiberStartOptions options = {};
+    options.config_path = config_path_chars.c_str();
+    options.database_prefix = database_prefix_chars.c_str();
+    options.log_level = log_level_chars.c_str();
+
+    FiberFfiStatus result = fiber_prepare_ckb(
+            &options,
+            emit_ckb_prepare_completion,
+            nullptr
+    );
+
+    if (result == FIBER_FFI_STATUS_OK) {
+        return to_java_string(env, "CKB preparation started");
+    }
+    return to_java_string(env, result_message("prepare CKB", result));
 }
 
 extern "C" JNIEXPORT jstring JNICALL
@@ -159,28 +280,26 @@ Java_com_example_fiberdemo_FiberRuntime_nativeStart(
         return to_java_string(env, "Fiber already running");
     }
 
-    const char *config_path_chars = env->GetStringUTFChars(config_path, nullptr);
-    const char *database_prefix_chars = env->GetStringUTFChars(database_prefix, nullptr);
-    const char *log_level_chars = env->GetStringUTFChars(log_level, nullptr);
+    JniUtfString config_path_chars(env, config_path);
+    JniUtfString database_prefix_chars(env, database_prefix);
+    JniUtfString log_level_chars(env, log_level);
+    if (!config_path_chars.is_present() || !database_prefix_chars.valid_or_null() ||
+        !log_level_chars.valid_or_null()) {
+        return to_java_string(env, "Fiber started failed: invalid string argument");
+    }
 
     FiberStartOptions options = {};
-    options.config_path = config_path_chars;
-    options.database_prefix = database_prefix_chars;
-    options.log_level = log_level_chars;
+    options.config_path = config_path_chars.c_str();
+    options.database_prefix = database_prefix_chars.c_str();
+    options.log_level = log_level_chars.c_str();
     options.event_callback = emit_native_event;
     options.event_callback_user_data = nullptr;
-
-    setenv("FIBER_SECRET_KEY_PASSWORD", "fiber-demo-secret-key-password", 0);
 
     FiberHandle *started_handle = nullptr;
     FiberFfiStatus result = fiber_start(&options, &started_handle);
     if (result == FIBER_FFI_STATUS_OK) {
         fiber_handle = started_handle;
     }
-
-    env->ReleaseStringUTFChars(config_path, config_path_chars);
-    env->ReleaseStringUTFChars(database_prefix, database_prefix_chars);
-    env->ReleaseStringUTFChars(log_level, log_level_chars);
 
     return to_java_string(env, result_message("started", result));
 }
@@ -246,28 +365,21 @@ Java_com_example_fiberdemo_FiberRuntime_nativeConnectPeer(
         return to_java_string(env, "ERROR\nFiber connectPeer failed: node is not running");
     }
 
-    const char *address_chars = address == nullptr ? nullptr : env->GetStringUTFChars(address, nullptr);
-    const char *pubkey_chars = pubkey == nullptr ? nullptr : env->GetStringUTFChars(pubkey, nullptr);
-    const char *addr_type_chars = addr_type == nullptr ? nullptr : env->GetStringUTFChars(addr_type, nullptr);
+    JniUtfString address_chars(env, address);
+    JniUtfString pubkey_chars(env, pubkey);
+    JniUtfString addr_type_chars(env, addr_type);
+    if (!address_chars.valid_or_null() || !pubkey_chars.valid_or_null() ||
+        !addr_type_chars.valid_or_null()) {
+        return to_java_string(env, "ERROR\nFiber connectPeer failed: invalid string argument");
+    }
 
     FiberConnectPeerOptions options = {};
-    options.address = address_chars;
-    options.pubkey = pubkey_chars;
-    options.addr_type = addr_type_chars;
+    options.address = address_chars.c_str();
+    options.pubkey = pubkey_chars.c_str();
+    options.addr_type = addr_type_chars.c_str();
     options.save = save ? 1 : 0;
 
     FiberFfiStatus result = fiber_connect_peer(fiber_handle, &options);
-
-    if (address_chars != nullptr) {
-        env->ReleaseStringUTFChars(address, address_chars);
-    }
-    if (pubkey_chars != nullptr) {
-        env->ReleaseStringUTFChars(pubkey, pubkey_chars);
-    }
-    if (addr_type_chars != nullptr) {
-        env->ReleaseStringUTFChars(addr_type, addr_type_chars);
-    }
-
     return to_java_string(env, prefixed_result(result, "Fiber peer connected", "connectPeer"));
 }
 
@@ -300,27 +412,25 @@ Java_com_example_fiberdemo_FiberRuntime_nativeOpenChannel(
         return to_java_string(env, "ERROR\nFiber createChannel failed: node is not running");
     }
 
-    const char *pubkey_chars = env->GetStringUTFChars(pubkey, nullptr);
-    const char *funding_amount_chars = env->GetStringUTFChars(funding_amount_hex, nullptr);
+    JniUtfString pubkey_chars(env, pubkey);
+    JniUtfString funding_amount_chars(env, funding_amount_hex);
+    if (!pubkey_chars.is_present() || !funding_amount_chars.is_present()) {
+        return to_java_string(env, "ERROR\nFiber createChannel failed: missing required argument");
+    }
 
     FiberOpenChannelOptions options = FIBER_OPEN_CHANNEL_OPTIONS_INIT;
-    options.pubkey = pubkey_chars;
-    bool parsed_amount = parse_fiber_u128_hex(funding_amount_chars, &options.funding_amount);
+    options.pubkey = pubkey_chars.c_str();
+    if (!parse_fiber_u128_hex(funding_amount_chars.c_str(), &options.funding_amount)) {
+        return to_java_string(env, "ERROR\nFiber createChannel failed: invalid funding amount");
+    }
 
     char *temporary_channel_id = nullptr;
-    FiberFfiStatus result = parsed_amount
-                            ? fiber_open_channel(fiber_handle, &options, &temporary_channel_id)
-                            : FIBER_FFI_STATUS_INVALID_ARGUMENT;
+    FiberFfiStatus result = fiber_open_channel(fiber_handle, &options, &temporary_channel_id);
     std::string value;
     if (result == FIBER_FFI_STATUS_OK && temporary_channel_id != nullptr) {
         value = temporary_channel_id;
         fiber_string_free(temporary_channel_id);
-    } else if (!parsed_amount) {
-        value = "invalid funding amount";
     }
-
-    env->ReleaseStringUTFChars(pubkey, pubkey_chars);
-    env->ReleaseStringUTFChars(funding_amount_hex, funding_amount_chars);
     return to_java_string(env, prefixed_result(result, value, "createChannel"));
 }
 
@@ -335,14 +445,17 @@ Java_com_example_fiberdemo_FiberRuntime_nativeShutdownChannel(
         return to_java_string(env, "ERROR\nFiber shutdownChannel failed: node is not running");
     }
 
-    const char *channel_id_chars = env->GetStringUTFChars(channel_id, nullptr);
+    JniUtfString channel_id_chars(env, channel_id);
+    if (!channel_id_chars.is_present()) {
+        return to_java_string(env, "ERROR\nFiber shutdownChannel failed: channel_id is null");
+    }
+
     FiberShutdownChannelOptions options = FIBER_SHUTDOWN_CHANNEL_OPTIONS_INIT;
-    options.channel_id = channel_id_chars;
+    options.channel_id = channel_id_chars.c_str();
     options.has_force = 1;
     options.force = force ? 1 : 0;
 
     FiberFfiStatus result = fiber_shutdown_channel(fiber_handle, &options);
-    env->ReleaseStringUTFChars(channel_id, channel_id_chars);
     return to_java_string(env, prefixed_result(result, "Fiber channel shutdown requested", "shutdownChannel"));
 }
 
@@ -357,30 +470,25 @@ Java_com_example_fiberdemo_FiberRuntime_nativeNewInvoice(
         return to_java_string(env, "ERROR\nFiber newInvoice failed: node is not running");
     }
 
-    const char *amount_chars = env->GetStringUTFChars(amount_hex, nullptr);
-    const char *description_chars =
-            description == nullptr ? nullptr : env->GetStringUTFChars(description, nullptr);
+    JniUtfString amount_chars(env, amount_hex);
+    JniUtfString description_chars(env, description);
+    if (!amount_chars.is_present() || !description_chars.valid_or_null()) {
+        return to_java_string(env, "ERROR\nFiber newInvoice failed: invalid string argument");
+    }
 
     FiberNewInvoiceOptions options = FIBER_NEW_INVOICE_OPTIONS_INIT;
-    bool parsed_amount = parse_fiber_u128_hex(amount_chars, &options.amount);
-    options.description = description_chars;
-    options.currency = FIBER_INVOICE_CURRENCY_FIBD;
+    if (!parse_fiber_u128_hex(amount_chars.c_str(), &options.amount)) {
+        return to_java_string(env, "ERROR\nFiber newInvoice failed: invalid amount");
+    }
+    options.description = description_chars.c_str();
+    options.currency = FIBER_INVOICE_CURRENCY_DEFAULT;
 
     char *invoice_address = nullptr;
-    FiberFfiStatus result = parsed_amount
-                            ? fiber_new_invoice(fiber_handle, &options, &invoice_address)
-                            : FIBER_FFI_STATUS_INVALID_ARGUMENT;
+    FiberFfiStatus result = fiber_new_invoice(fiber_handle, &options, &invoice_address);
     std::string value;
     if (result == FIBER_FFI_STATUS_OK && invoice_address != nullptr) {
         value = invoice_address;
         fiber_string_free(invoice_address);
-    } else if (!parsed_amount) {
-        value = "invalid amount";
-    }
-
-    env->ReleaseStringUTFChars(amount_hex, amount_chars);
-    if (description_chars != nullptr) {
-        env->ReleaseStringUTFChars(description, description_chars);
     }
     return to_java_string(env, prefixed_result(result, value, "newInvoice"));
 }
@@ -395,9 +503,13 @@ Java_com_example_fiberdemo_FiberRuntime_nativeSendPayment(
         return to_java_string(env, "ERROR\nFiber sendPayment failed: node is not running");
     }
 
-    const char *invoice_chars = env->GetStringUTFChars(invoice, nullptr);
+    JniUtfString invoice_chars(env, invoice);
+    if (!invoice_chars.is_present()) {
+        return to_java_string(env, "ERROR\nFiber sendPayment failed: invoice is null");
+    }
+
     FiberSendPaymentOptions options = FIBER_SEND_PAYMENT_OPTIONS_INIT;
-    options.invoice = invoice_chars;
+    options.invoice = invoice_chars.c_str();
 
     char *json = nullptr;
     FiberFfiStatus result = fiber_send_payment(fiber_handle, &options, &json);
@@ -406,6 +518,5 @@ Java_com_example_fiberdemo_FiberRuntime_nativeSendPayment(
         value = json;
         fiber_string_free(json);
     }
-    env->ReleaseStringUTFChars(invoice, invoice_chars);
     return to_java_string(env, prefixed_result(result, value, "sendPayment"));
 }
