@@ -38,35 +38,36 @@ jobs:
       - run: cargo test --locked -p fiber-ffi --features disable-ckb-rpc
       - run: cargo test --locked -p fiber-ffi --no-default-features --features sqlite,disable-ckb-rpc,light-client-sqlite
 
-  build-ios:
-    name: Build iOS dylibs (device + simulator, arm64)
-    runs-on: macos-15
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dsherret/rust-toolchain-file@v1
-      - uses: Swatinem/rust-cache@v2
-      - run: make build-ios build-ios-sim
-      - name: Verify iOS dylibs
-        run: |
-          for dylib in target/aarch64-apple-ios/release/libfiber_ffi.dylib target/aarch64-apple-ios-sim/release/libfiber_ffi.dylib; do
-            lipo -archs "$dylib" | grep -qx 'arm64'
-            otool -D "$dylib" | grep -Fq '@rpath/libfiber_ffi.dylib'
-          done
-          vtool -show-build target/aarch64-apple-ios/release/libfiber_ffi.dylib | grep -Eq 'platform (IOS|2)$'
-          vtool -show-build target/aarch64-apple-ios-sim/release/libfiber_ffi.dylib | grep -Eq 'platform (IOSSIMULATOR|7)$'
-      - run: |
-          mkdir -p dist/ios-arm64/include dist/ios-sim-arm64/include
-          cp target/aarch64-apple-ios/release/libfiber_ffi.dylib dist/ios-arm64/
-          cp crates/fiber-ffi/include/fiber_ffi.h dist/ios-arm64/include/
-          cp target/aarch64-apple-ios-sim/release/libfiber_ffi.dylib dist/ios-sim-arm64/
-          cp crates/fiber-ffi/include/fiber_ffi.h dist/ios-sim-arm64/include/
-          tar -C dist -czf fiber-ffi-${{ env.ARTIFACT_SHA }}-ios-arm64.tar.gz ios-arm64
-          tar -C dist -czf fiber-ffi-${{ env.ARTIFACT_SHA }}-ios-sim-arm64.tar.gz ios-sim-arm64
-      - uses: actions/upload-artifact@v4
-        with:
-          name: fiber-ffi-ios
-          path: fiber-ffi-${{ env.ARTIFACT_SHA }}-ios-*.tar.gz
-          if-no-files-found: error
+  # iOS build temporarily disabled while focusing on Android.
+  # build-ios:
+  #   name: Build iOS dylibs (device + simulator, arm64)
+  #   runs-on: macos-15
+  #   steps:
+  #     - uses: actions/checkout@v7
+  #     - uses: dsherret/rust-toolchain-file@v1
+  #     - uses: Swatinem/rust-cache@v2
+  #     - run: make build-ios build-ios-sim
+  #     - name: Verify iOS dylibs
+  #       run: |
+  #         for dylib in target/aarch64-apple-ios/release/libfiber_ffi.dylib target/aarch64-apple-ios-sim/release/libfiber_ffi.dylib; do
+  #           lipo -archs "$dylib" | grep -qx 'arm64'
+  #           otool -D "$dylib" | grep -Fq '@rpath/libfiber_ffi.dylib'
+  #         done
+  #         vtool -show-build target/aarch64-apple-ios/release/libfiber_ffi.dylib | grep -Eq 'platform (IOS|2)$'
+  #         vtool -show-build target/aarch64-apple-ios-sim/release/libfiber_ffi.dylib | grep -Eq 'platform (IOSSIMULATOR|7)$'
+  #     - run: |
+  #         mkdir -p dist/ios-arm64/include dist/ios-sim-arm64/include
+  #         cp target/aarch64-apple-ios/release/libfiber_ffi.dylib dist/ios-arm64/
+  #         cp crates/fiber-ffi/include/fiber_ffi.h dist/ios-arm64/include/
+  #         cp target/aarch64-apple-ios-sim/release/libfiber_ffi.dylib dist/ios-sim-arm64/
+  #         cp crates/fiber-ffi/include/fiber_ffi.h dist/ios-sim-arm64/include/
+  #         tar -C dist -czf fiber-ffi-${{ env.ARTIFACT_SHA }}-ios-arm64.tar.gz ios-arm64
+  #         tar -C dist -czf fiber-ffi-${{ env.ARTIFACT_SHA }}-ios-sim-arm64.tar.gz ios-sim-arm64
+  #     - uses: actions/upload-artifact@v4
+  #       with:
+  #         name: fiber-ffi-ios
+  #         path: fiber-ffi-${{ env.ARTIFACT_SHA }}-ios-*.tar.gz
+  #         if-no-files-found: error
 
   build-android:
     name: Build Android cdylib (arm64-v8a)

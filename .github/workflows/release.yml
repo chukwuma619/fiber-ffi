@@ -31,29 +31,31 @@ jobs:
           path: fiber-ffi-${{ github.ref_name }}-linux-x86_64.tar.gz
 
   build-macos:
-    name: Build macOS & iOS dylibs (arm64)
+    name: Build macOS dylib (arm64)
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v7
       - uses: dsherret/rust-toolchain-file@v1
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --release --locked -p fiber-ffi --no-default-features --features sqlite,ckb-light-client-portable
-      - run: make build-ios build-ios-sim
+      # iOS release build temporarily disabled while focusing on Android.
+      # - run: make build-ios build-ios-sim
       - run: |
-          mkdir -p dist/darwin-arm64/include dist/ios-arm64/include dist/ios-sim-arm64/include
+          mkdir -p dist/darwin-arm64/include
           cp target/release/libfiber_ffi.dylib dist/darwin-arm64/
           cp crates/fiber-ffi/include/fiber_ffi.h dist/darwin-arm64/include/
-          cp target/aarch64-apple-ios/release/libfiber_ffi.dylib dist/ios-arm64/
-          cp crates/fiber-ffi/include/fiber_ffi.h dist/ios-arm64/include/
-          cp target/aarch64-apple-ios-sim/release/libfiber_ffi.dylib dist/ios-sim-arm64/
-          cp crates/fiber-ffi/include/fiber_ffi.h dist/ios-sim-arm64/include/
           tar -C dist -czf fiber-ffi-${{ github.ref_name }}-darwin-arm64.tar.gz darwin-arm64
-          tar -C dist -czf fiber-ffi-${{ github.ref_name }}-ios-arm64.tar.gz ios-arm64
-          tar -C dist -czf fiber-ffi-${{ github.ref_name }}-ios-sim-arm64.tar.gz ios-sim-arm64
+          # mkdir -p dist/ios-arm64/include dist/ios-sim-arm64/include
+          # cp target/aarch64-apple-ios/release/libfiber_ffi.dylib dist/ios-arm64/
+          # cp crates/fiber-ffi/include/fiber_ffi.h dist/ios-arm64/include/
+          # cp target/aarch64-apple-ios-sim/release/libfiber_ffi.dylib dist/ios-sim-arm64/
+          # cp crates/fiber-ffi/include/fiber_ffi.h dist/ios-sim-arm64/include/
+          # tar -C dist -czf fiber-ffi-${{ github.ref_name }}-ios-arm64.tar.gz ios-arm64
+          # tar -C dist -czf fiber-ffi-${{ github.ref_name }}-ios-sim-arm64.tar.gz ios-sim-arm64
       - uses: actions/upload-artifact@v4
         with:
           name: fiber-ffi-apple
-          path: fiber-ffi-${{ github.ref_name }}-*.tar.gz
+          path: fiber-ffi-${{ github.ref_name }}-darwin-arm64.tar.gz
 
   build-android:
     name: Build Android cdylib (arm64-v8a)
