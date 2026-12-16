@@ -4317,11 +4317,12 @@ mod tests {
         result_json: *const c_char,
         user_data: *mut c_void,
     ) {
-        let sender = &*(user_data as *const std_mpsc::Sender<PrepareCallbackMessage>);
+        let sender = Box::from_raw(user_data as *mut std_mpsc::Sender<PrepareCallbackMessage>);
         let result_json = CStr::from_ptr(result_json).to_string_lossy().into_owned();
         sender
             .send((status, result_json, thread::current().id()))
             .expect("test receiver must remain alive");
+        drop(sender);
     }
 
     #[test]
@@ -4339,14 +4340,26 @@ mod tests {
             std_mpsc::Sender<PrepareCallbackMessage>,
             std_mpsc::Receiver<PrepareCallbackMessage>,
         ) = std_mpsc::channel();
-        let sender_ptr = (&sender as *const std_mpsc::Sender<_>) as *mut c_void;
+        let sender_ptr = Box::into_raw(Box::new(sender)) as *mut c_void;
 
         let status = unsafe { fiber_prepare_ckb(&options, Some(prepare_callback), sender_ptr) };
+        if status != FiberFfiStatus::Ok {
+            unsafe {
+                drop(Box::from_raw(
+                    sender_ptr as *mut std_mpsc::Sender<PrepareCallbackMessage>,
+                ));
+            }
+        }
         assert_eq!(status, FiberFfiStatus::Ok);
 
         let (callback_status, result_json, callback_thread) = receiver
             .recv_timeout(Duration::from_secs(2))
             .expect("preparation callback must run");
+        assert_eq!(
+            receiver.recv_timeout(Duration::from_secs(2)),
+            Err(std_mpsc::RecvTimeoutError::Disconnected),
+            "preparation callback must drop owned sender before test returns"
+        );
         assert_eq!(callback_status, FiberFfiStatus::Ok);
         assert_ne!(callback_thread, caller_thread);
         assert_eq!(
