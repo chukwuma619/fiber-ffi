@@ -32,3 +32,44 @@ jobs:
       - run: cargo test --locked -p fiber-ffi
       - run: cargo test --locked -p fiber-ffi --features disable-ckb-rpc
       - run: cargo test --locked -p fiber-ffi --no-default-features --features sqlite,disable-ckb-rpc,light-client-sqlite
+
+  build-ios:
+    name: Build iOS dylibs (device + simulator, arm64)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dsherret/rust-toolchain-file@v1
+      - uses: Swatinem/rust-cache@v2
+      - run: make build-ios build-ios-sim
+      - run: |
+          mkdir -p dist/ios-arm64/include dist/ios-sim-arm64/include
+          cp target/aarch64-apple-ios/release/libfiber_ffi.dylib dist/ios-arm64/
+          cp crates/fiber-ffi/include/fiber_ffi.h dist/ios-arm64/include/
+          cp target/aarch64-apple-ios-sim/release/libfiber_ffi.dylib dist/ios-sim-arm64/
+          cp crates/fiber-ffi/include/fiber_ffi.h dist/ios-sim-arm64/include/
+          tar -C dist -czf fiber-ffi-${{ github.sha }}-ios-arm64.tar.gz ios-arm64
+          tar -C dist -czf fiber-ffi-${{ github.sha }}-ios-sim-arm64.tar.gz ios-sim-arm64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fiber-ffi-ios
+          path: fiber-ffi-${{ github.sha }}-ios-*.tar.gz
+
+  build-android:
+    name: Build Android cdylib (arm64-v8a)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dsherret/rust-toolchain-file@v1
+      - uses: Swatinem/rust-cache@v2
+      - run: |
+          export ANDROID_NDK_HOME="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
+          test -n "$ANDROID_NDK_HOME"
+          make build-android
+          mkdir -p dist/android-arm64-v8a/include
+          cp target/aarch64-linux-android/release/libfiber_ffi.so dist/android-arm64-v8a/
+          cp crates/fiber-ffi/include/fiber_ffi.h dist/android-arm64-v8a/include/
+          tar -C dist -czf fiber-ffi-${{ github.sha }}-android-arm64-v8a.tar.gz android-arm64-v8a
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fiber-ffi-android-arm64-v8a
+          path: fiber-ffi-${{ github.sha }}-android-arm64-v8a.tar.gz
