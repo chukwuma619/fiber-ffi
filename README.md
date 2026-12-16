@@ -120,6 +120,10 @@ The library is linked with 16 KB ELF LOAD segment alignment (`-Wl,-z,max-page-si
 - [Configuration Reference](docs/configuration.md)
 - [Embedded CKB Light Client Design](docs/ckb-light-client.md)
 
+## Credits
+
+The embedded CKB Light Client gateway comes from joii2020's dev.ckb-light-cli branch (merged in #1). MIT licensed, see LICENSE.
+
 ## Contributing & Security
 
 - [Contributing Guide](CONTRIBUTING.md)
