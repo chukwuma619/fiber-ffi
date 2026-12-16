@@ -99,7 +99,9 @@ Applications must keep the config file contents, config path, database
 directory, CKB funding key, and effective history height unchanged between
 preparation and `fiber_start`.
 If Fiber is started while CKB is still preparing, the start call fails and the
-application should wait for the terminal callback before retrying.
+application should wait for the terminal callback before retrying. Call
+`fiber_cancel_prepare_ckb` (or `native::cancel_prepare_ckb`) to cancel an
+in-progress or prepared-but-unstarted CKB preparation before `fiber_start`.
 
 After Fiber starts, `fiber_ckb_readiness` reports the live chain/indexer state.
 `fiber_ckb_balance` derives the configured funding lock and queries its cells
@@ -246,35 +248,22 @@ header is `include/fiber_ffi.h`.
 Android uses the `cdylib` output. The crate enables vendored OpenSSL so local
 builds do not depend on a system OpenSSL installation.
 
-Point `ANDROID_NDK_HOME` or `NDK_HOME` to the Android NDK.
-
-Windows:
-
-```bat
-scripts\build-android.bat
-```
-
-The Windows batch script expects MSYS2 build tools at `C:\msys64\usr\bin` so
-vendored OpenSSL can run a Unix-style `perl`. Install MSYS2 packages if needed:
-
-```sh
-pacman -S perl make
-```
-
-WSL, Linux, macOS, or Git Bash:
+Point `ANDROID_NDK_HOME` to the Android NDK, then build on WSL, Linux, or macOS:
 
 ```sh
 make build-android
 ```
 
-For the Android `Prepare CKB` demo with no full-node RPC dependency, build the
-library with the embedded portable Light Client enabled:
+By default `Makefile` uses `MOBILE_FEATURES ?= sqlite,disable-ckb-rpc,light-client-sqlite`,
+which embeds the SQLite-backed CKB Light Client for the Android `Prepare CKB`
+demo without requiring RocksDB or a full-node RPC. To build for external-RPC
+mode instead, pass:
 
 ```sh
-make build-android MOBILE_FEATURES="sqlite ckb-light-client-portable"
+make build-android MOBILE_FEATURES="sqlite"
 ```
 
 Copy the resulting `libfiber_ffi.so` into
 `demos/android/app/src/main/jniLibs/arm64-v8a/` before building the APK. A
-library built with the default `sqlite` feature still exposes
+library built with `MOBILE_FEATURES="sqlite"` still exposes
 `fiber_prepare_ckb`, but reports `mode: external_rpc` and `skipped: true`.

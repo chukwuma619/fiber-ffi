@@ -24,12 +24,15 @@ The JNI bridge links `libfiber_ffi.so` directly and calls the exported functions
 - `fiber_start(const FiberStartOptions *options, FiberHandle **out_handle)`
 - `fiber_stop(FiberHandle *handle)`
 
-To exercise the `Prepare CKB` button with the embedded Light Client rather than
-the asynchronous external-RPC no-op, build from the repository root with:
+To exercise the `Prepare CKB` button with the embedded SQLite Light Client rather
+than the asynchronous external-RPC no-op, build from the repository root with
+the default `Makefile` mobile features (`MOBILE_FEATURES ?= sqlite,disable-ckb-rpc,light-client-sqlite`):
 
 ```sh
-make build-android MOBILE_FEATURES="sqlite ckb-light-client-portable"
+make build-android
 ```
+
+For external-RPC mode instead, pass `make build-android MOBILE_FEATURES="sqlite"`.
 
 The bundled testnet config starts its first-run scan at `0x125bae1`, the block
 containing the oldest configured Fiber contract dependency. This is suitable

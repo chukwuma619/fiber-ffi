@@ -1,28 +1,38 @@
 #include "fiber_ffi.h"
 
 #include <inttypes.h>
-#include <stdatomic.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-static atomic_int ckb_prepare_finished = 0;
-static atomic_int ckb_prepare_succeeded = 0;
+typedef struct PrepareState {
+  pthread_mutex_t mutex;
+  pthread_cond_t condition;
+  int finished;
+  int succeeded;
+} PrepareState;
 
 static void on_ckb_prepared(FiberFfiStatus status, const char *result_json,
                             void *user_data) {
-  (void)user_data;
+  PrepareState *state = (PrepareState *)user_data;
   printf("fiber_prepare_ckb: %s\n", result_json != NULL ? result_json : "null");
   fflush(stdout);
+  if (state == NULL) {
+    return;
+  }
   if (status == FIBER_FFI_STATUS_OK && result_json != NULL &&
       strstr(result_json, "\"ready\":true") == NULL) {
     return;
   }
-  atomic_store(&ckb_prepare_succeeded,
-               status == FIBER_FFI_STATUS_OK && result_json != NULL &&
-                   strstr(result_json, "\"ready\":true") != NULL &&
-                   strstr(result_json, "\"mode\":\"light_client\"") != NULL);
-  atomic_store(&ckb_prepare_finished, 1);
+  pthread_mutex_lock(&state->mutex);
+  state->succeeded =
+      status == FIBER_FFI_STATUS_OK && result_json != NULL &&
+      strstr(result_json, "\"ready\":true") != NULL &&
+      strstr(result_json, "\"mode\":\"light_client\"") != NULL;
+  state->finished = 1;
+  pthread_cond_signal(&state->condition);
+  pthread_mutex_unlock(&state->mutex);
 }
 
 static void print_last_error(const char *operation, FiberFfiStatus status) {
@@ -70,15 +80,29 @@ int main(int argc, char **argv) {
          funding_address, history_start_block);
   fiber_string_free(funding_address);
 
+  PrepareState prepare_state = {
+      .mutex = PTHREAD_MUTEX_INITIALIZER,
+      .condition = PTHREAD_COND_INITIALIZER,
+      .finished = 0,
+      .succeeded = 0,
+  };
   status = fiber_prepare_ckb_with_history_start_block(
-      &options, history_start_block, on_ckb_prepared, NULL);
+      &options, history_start_block, on_ckb_prepared, &prepare_state);
   if (status != FIBER_FFI_STATUS_OK) {
     print_last_error("fiber_prepare_ckb_with_history_start_block", status);
+    pthread_cond_destroy(&prepare_state.condition);
+    pthread_mutex_destroy(&prepare_state.mutex);
     return 1;
   }
-  while (!atomic_load(&ckb_prepare_finished)) {
+  pthread_mutex_lock(&prepare_state.mutex);
+  while (!prepare_state.finished) {
+    pthread_cond_wait(&prepare_state.condition, &prepare_state.mutex);
   }
-  if (!atomic_load(&ckb_prepare_succeeded)) {
+  int prepare_succeeded = prepare_state.succeeded;
+  pthread_mutex_unlock(&prepare_state.mutex);
+  pthread_cond_destroy(&prepare_state.condition);
+  pthread_mutex_destroy(&prepare_state.mutex);
+  if (!prepare_succeeded) {
     fprintf(stderr,
             "fiber_prepare_ckb_with_history_start_block did not report Light "
             "Client readiness\n");

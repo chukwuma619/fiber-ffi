@@ -215,6 +215,7 @@ runner="$work_dir/ffi-smoke"
 library_dir="$repo_dir/target/debug"
 "${CC:-cc}" \
     -std=c11 \
+    -pthread \
     -I"$repo_dir/include" \
     "$script_dir/ffi_smoke.c" \
     -L"$library_dir" \

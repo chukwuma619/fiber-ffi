@@ -48,6 +48,8 @@ const UNKNOWN_TX_INDEX: u32 = u32::MAX;
 // Bump the marker when changing subscription semantics. V2 deliberately drops
 // scripts discovered by the old, unrestricted get_transaction path once, then
 // preserves scripts added by the controlled tracked-transaction expansion.
+// Both custom keys start with b'F' (0x46), which must stay disjoint from
+// ckb_light_client_lib::storage::KeyPrefix variants.
 const REQUIRED_SCRIPTS_MARKER_KEY: &[u8] = b"FIBER_FFI_REQUIRED_SCRIPTS_V2";
 const SCRIPT_COVERAGE_KEY_PREFIX: &[u8] = b"FIBER_FFI_SCRIPT_COVERAGE_V2";
 
@@ -2688,5 +2690,24 @@ mod tests {
                 .code,
             ErrorCode::InvalidParams
         );
+    }
+
+    #[test]
+    fn custom_storage_keys_do_not_collide_with_light_client_key_prefixes() {
+        use ckb_light_client_lib::storage::KeyPrefix;
+
+        let prefixes = [
+            KeyPrefix::TxHash as u8,
+            KeyPrefix::CellLockScript as u8,
+            KeyPrefix::CellTypeScript as u8,
+            KeyPrefix::TxLockScript as u8,
+            KeyPrefix::TxTypeScript as u8,
+            KeyPrefix::BlockHash as u8,
+            KeyPrefix::BlockNumber as u8,
+            KeyPrefix::CheckPointIndex as u8,
+            KeyPrefix::Meta as u8,
+        ];
+        assert!(!prefixes.contains(&super::REQUIRED_SCRIPTS_MARKER_KEY[0]));
+        assert!(!prefixes.contains(&super::SCRIPT_COVERAGE_KEY_PREFIX[0]));
     }
 }

@@ -90,27 +90,33 @@ Cargo 功能开关在编译时决定是否包含 Light Client。已经编译好�
 [features]
 default = ["rocksdb", "watchtower"]
 disable-ckb-rpc = [
-    "dep:ckb-light-client-lib",
+    "dep:ckb-app-config",
     "dep:ckb-async-runtime",
+    "dep:ckb-hash",
+    "dep:ckb-jsonrpc-types",
+    "dep:ckb-light-client-lib",
     "dep:ckb-network",
     "dep:ckb-stop-handler",
     "dep:jsonrpc-core",
     "dep:jsonrpc-http-server",
 ]
+light-client-rocksdb = ["disable-ckb-rpc", "ckb-light-client-lib/rocksdb"]
+light-client-sqlite = ["disable-ckb-rpc", "ckb-light-client-lib/sqlite"]
+ckb-light-client-portable = ["light-client-rocksdb", "fnn/portable", "dep:ckb-rocksdb"]
 
 [dependencies]
-ckb-light-client-lib = { git = "https://github.com/nervosnetwork/ckb-light-client.git", rev = "12e29522ab7e078ada704d4ac04cbc0498009b7b", optional = true }
-ckb-async-runtime = { version = "...", optional = true }
-ckb-network = { version = "...", optional = true }
-ckb-stop-handler = { version = "...", optional = true }
-jsonrpc-core = { version = "...", optional = true }
-jsonrpc-http-server = { version = "...", optional = true }
+ckb-light-client-lib = { git = "https://github.com/nervosnetwork/ckb-light-client.git", rev = "7e4ebf23adcb6fd338f77940a76651ace119b191", default-features = false, optional = true }
+ckb-async-runtime = { version = "=1.1.1", optional = true }
+ckb-network = { version = "=1.2.3", optional = true }
+ckb-stop-handler = { version = "=1.1.1", optional = true }
+jsonrpc-core = { version = "18", optional = true }
+jsonrpc-http-server = { version = "18", optional = true }
 ```
 
 `disable-ckb-rpc` 不加入 `default`。编译方式如下：
 
 - 不传功能开关：保持现有的外部 CKB 全节点 RPC 模式。
-- `--features disable-ckb-rpc`：编译 Light Client 依赖并启动内置 Light Client。
+- `--features disable-ckb-rpc`：编译 Light Client 依赖并启动内置 Light Client（默认存储使用 RocksDB；移动端/跨平台构建可选 `light-client-sqlite`、`light-client-rocksdb` 或 `ckb-light-client-portable`）。
 
 项目直接使用固定提交的上游 `ckb-light-client-lib`，以保证构建可复现。
 
@@ -515,19 +521,17 @@ Fiber 启动前必须满足：
 
 桌面端的第一个验证版本建议先使用 Light Client 的 RocksDB。这是当前默认的存储方式，也比较成熟。Light Client 和 Fiber 使用不同的数据目录，不共享数据库。
 
-### 9.2 SQLite 冲突
+### 9.2 SQLite 存储支持（历史依赖冲突已解决）
 
-当前移动端 `fiber-ffi` 使用：
+早期版本的 `ckb-light-client-lib` 依赖 `rusqlite 0.32` / `libsqlite3-sys 0.30`，与 Fiber 使用的 `rusqlite 0.34` / `libsqlite3-sys 0.32` 存在 `links = "sqlite3"` 符号冲突。
 
-- Fiber：`rusqlite 0.34` / `libsqlite3-sys 0.32`
-- Light Client：`rusqlite 0.32` / `libsqlite3-sys 0.30`
+当前 `Cargo.toml` 固定的 `ckb-light-client-lib` 提交（`7e4ebf23adcb6fd338f77940a76651ace119b191`）已升级至 `rusqlite 0.34`，与 Fiber 的 `rusqlite` / `libsqlite3-sys` 版本一致，因此 iOS/Android 移动端及桌面端均可直接使用：
 
-同一个 `cdylib` 动态库不能同时链接两个不同版本的 `libsqlite3-sys`，因为两者都声明了 `links = "sqlite3"`。在不修改 Light Client 源码的前提下，有两种选择：
+```sh
+cargo check --locked --no-default-features --features sqlite,disable-ckb-rpc,light-client-sqlite
+```
 
-1. Fiber 继续使用 SQLite，Light Client 改用 RocksDB。这种方法可以用来验证方案，但会增加安装包大小，也会让移动端编译更复杂。
-2. 把 Light Client 的 `rusqlite` 升级到与 Fiber 相同的版本。正式移动版建议使用这种方法，但需要修改 Light Client 源码，并把修改提交给 Light Client 项目，或者临时维护一份修改后的源码。
-
-因此，桌面端验证版本可以在不修改 Fiber 和 Light Client 源码的情况下完成。如果要正式支持 iOS、Android 和 SQLite，就必须先统一依赖版本，否则无法完成编译。
+如需让 Fiber 使用 SQLite 同时让 Light Client 使用可移植 RocksDB，也可组合 `sqlite,ckb-light-client-portable`。
 
 ## 10. 日志和运行指标
 

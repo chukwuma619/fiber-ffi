@@ -1057,7 +1057,7 @@ pub unsafe extern "C" fn fiber_prepare_ckb_with_history_start_block(
 /// Returns `FIBER_FFI_STATUS_INVALID_ARGUMENT` if the prepared CKB runtime is
 /// currently in use by a running Fiber node (`fiber_stop` must be called instead).
 #[no_mangle]
-pub unsafe extern "C" fn fiber_cancel_prepare_ckb() -> FiberFfiStatus {
+pub extern "C" fn fiber_cancel_prepare_ckb() -> FiberFfiStatus {
     ffi_boundary(|| {
         native::cancel_prepare_ckb().map_err(FfiError::from)?;
         Ok(FiberFfiStatus::Ok)
@@ -4471,13 +4471,21 @@ mod embedded_prepare_tests {
         std::fs::remove_dir_all(directory).unwrap();
     }
 
+    static CKB_PREPARATION_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn cancel_prepare_ckb_succeeds_when_idle() {
+        let _test_guard = CKB_PREPARATION_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         native::cancel_prepare_ckb().unwrap();
     }
 
     #[test]
     fn ckb_in_use_guard_clears_in_use_state_on_panic_unwind() {
+        let _test_guard = CKB_PREPARATION_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let key = CkbPreparationKey {
             config_path: "test-guard.yml".to_string(),
             database_prefix: None,
