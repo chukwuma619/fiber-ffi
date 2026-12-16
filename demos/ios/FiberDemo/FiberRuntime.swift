@@ -28,6 +28,7 @@ final class FiberRuntime {
     }
 
     private let lock = NSRecursiveLock()
+    private let eventHandlerLock = NSLock()
     private let fileManager = FileManager.default
     private var handle: OpaquePointer?
     private var runningFlag = false
@@ -42,9 +43,9 @@ final class FiberRuntime {
     }
 
     func setEventHandler(_ handler: ((String) -> Void)?) {
-        lock.withLock {
-            eventHandler = handler
-        }
+        eventHandlerLock.lock()
+        eventHandler = handler
+        eventHandlerLock.unlock()
     }
 
     func start() -> String {
@@ -264,9 +265,9 @@ final class FiberRuntime {
     }
 
     fileprivate func emitNativeEvent(_ eventJson: String) {
-        let handler = lock.withLock {
-            eventHandler
-        }
+        eventHandlerLock.lock()
+        let handler = eventHandler
+        eventHandlerLock.unlock()
         handler?(eventJson)
     }
 

@@ -114,7 +114,6 @@ pub(crate) struct LocalCkbNodeHandle {
 #[derive(Clone)]
 pub(crate) struct LocalCkbMonitor {
     router: RpcRouter,
-    operational_lag_tolerance: u64,
 }
 
 impl LocalCkbMonitor {
@@ -128,7 +127,7 @@ impl LocalCkbMonitor {
     }
 
     pub(crate) fn operational_lag_tolerance(&self) -> u64 {
-        self.operational_lag_tolerance
+        self.router.operational_lag_tolerance()
     }
 }
 
@@ -222,15 +221,16 @@ impl LocalCkbNodeHandle {
             Arc::clone(&peers),
             Arc::clone(&pending_txs),
         );
+        let operational_lag_tolerance = config.operational_lag_tolerance;
         let router = RpcRouter::new(
             storage,
             chain_data,
             Arc::clone(&consensus),
             pinned_cell_deps,
             config.peer_funding_liveness_rpc_url.clone(),
+            operational_lag_tolerance,
         )?;
         let startup_script_lag_tolerance = config.startup_script_lag_tolerance;
-        let operational_lag_tolerance = config.operational_lag_tolerance;
         let startup_min_peers = config.startup_min_peers;
         router.register_scripts(
             required_scripts
@@ -288,10 +288,7 @@ impl LocalCkbNodeHandle {
         Ok(Self {
             rpc_url,
             rpc_server: Some(rpc_server),
-            monitor: LocalCkbMonitor {
-                router,
-                operational_lag_tolerance,
-            },
+            monitor: LocalCkbMonitor { router },
             runtime_handle,
             runtime_stop_rx,
             _network_controller: network_controller,

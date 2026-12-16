@@ -402,12 +402,12 @@ impl FiberHandle {
             .map_err(|error| Error::new(ErrorKind::InvalidArgument, error))
     }
 
-    pub fn ckb_readiness(&self) -> super::CkbReadiness {
-        current_ckb_readiness(self)
+    pub async fn ckb_readiness(&self) -> super::CkbReadiness {
+        current_ckb_readiness(self).await
     }
 
     pub async fn ckb_balance(&self) -> Result<super::CkbBalance> {
-        let readiness = current_ckb_readiness(self);
+        let readiness = current_ckb_readiness(self).await;
         query_ckb_balance(&self.ckb_config, &self.fiber_config.chain, readiness)
             .await
             .map_err(|error| Error::new(ErrorKind::InvalidArgument, error))
@@ -447,7 +447,7 @@ impl FiberHandle {
         &self,
         params: types::OpenChannelParams,
     ) -> Result<types::OpenChannelResult> {
-        ensure_ckb_ready(self)?;
+        ensure_ckb_ready(self).await?;
         call_open_channel(self, params).await
     }
 

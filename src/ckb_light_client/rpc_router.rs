@@ -82,6 +82,7 @@ pub(crate) struct RpcRouter {
     indexed_script_starts: Arc<Mutex<HashMap<(packed::Script, IndexedScriptType), u64>>>,
     pinned_cell_deps: Arc<HashSet<packed::OutPoint>>,
     peer_funding_liveness_rpc: Option<PeerFundingLivenessRpc>,
+    operational_lag_tolerance: u64,
 }
 
 #[derive(Clone)]
@@ -230,6 +231,7 @@ impl RpcRouter {
         consensus: Arc<Consensus>,
         pinned_cell_deps: HashSet<packed::OutPoint>,
         peer_funding_liveness_rpc_url: Option<String>,
+        operational_lag_tolerance: u64,
     ) -> std::result::Result<Self, String> {
         let chain_service =
             LightClientChainService::new(chain_data.clone(), Arc::clone(&consensus));
@@ -245,7 +247,12 @@ impl RpcRouter {
             indexed_script_starts: Arc::new(Mutex::new(HashMap::new())),
             pinned_cell_deps: Arc::new(pinned_cell_deps),
             peer_funding_liveness_rpc,
+            operational_lag_tolerance,
         })
+    }
+
+    pub(crate) fn operational_lag_tolerance(&self) -> u64 {
+        self.operational_lag_tolerance
     }
 
     pub(crate) fn methods() -> impl Iterator<Item = &'static str> {
@@ -264,6 +271,14 @@ impl RpcRouter {
         indexed_tip_number(
             self.chain_service.get_tip_header().inner.number.value(),
             &self.chain_service.get_scripts(),
+        )
+    }
+
+    fn required_script_target_tip(&self) -> u64 {
+        required_script_target_tip(
+            self.chain_service.get_tip_header().inner.number.value(),
+            &self.chain_service.get_scripts(),
+            self.operational_lag_tolerance,
         )
     }
 
@@ -756,7 +771,7 @@ impl RpcRouter {
             ));
         }
 
-        let validation_tip = self.indexed_tip_number();
+        let validation_tip = self.required_script_target_tip();
         let out_point: packed::OutPoint = out_point.into();
         let tx_hash: H256 = out_point.tx_hash().unpack();
         let deadline = Instant::now() + REMOTE_DATA_TIMEOUT;
@@ -900,7 +915,7 @@ impl RpcRouter {
         // Freeze one already indexed and verified height for the whole
         // validation. Newly verified headers must not keep moving the finish
         // line while transaction scripts are being prepared.
-        let validation_tip = self.indexed_tip_number();
+        let validation_tip = self.required_script_target_tip();
         for header_hash in transaction.header_deps().into_iter() {
             let header_hash: H256 = header_hash.unpack();
             if self.fetch_header_until(&header_hash, deadline)?.is_none() {
@@ -1452,7 +1467,7 @@ impl RpcRouter {
         self.wait_script_ready_until(
             script,
             script_type,
-            self.indexed_tip_number(),
+            self.required_script_target_tip(),
             Instant::now() + REMOTE_DATA_TIMEOUT,
         )
     }
@@ -1489,7 +1504,7 @@ impl RpcRouter {
 
     fn wait_all_scripts_ready(&self) -> Result<()> {
         let deadline = Instant::now() + REMOTE_DATA_TIMEOUT;
-        let target_tip = self.indexed_tip_number();
+        let target_tip = self.required_script_target_tip();
         loop {
             let scripts = self.chain_service.get_scripts();
             if scripts.is_empty() {
@@ -2162,6 +2177,15 @@ fn indexed_tip_number(network_tip: u64, scripts: &[ScriptStatus]) -> u64 {
         .min(network_tip)
 }
 
+fn required_script_target_tip(
+    network_tip: u64,
+    scripts: &[ScriptStatus],
+    operational_lag_tolerance: u64,
+) -> u64 {
+    indexed_tip_number(network_tip, scripts)
+        .max(network_tip.saturating_sub(operational_lag_tolerance))
+}
+
 fn transaction_error(code: i64, name: &'static str, message: impl Into<String>) -> Error {
     let message = message.into();
     Error {
@@ -2196,7 +2220,7 @@ mod tests {
     use super::{
         collect_exact_page, find_recent_block_hash, indexed_tip_number,
         interpret_external_liveness_status, map_send_transaction_error,
-        output_matches_registered_scripts, reconcile_required_scripts,
+        output_matches_registered_scripts, reconcile_required_scripts, required_script_target_tip,
         resolve_epoch_view_for_fiber, route_method, IndexedScriptType, PeerFundingLivenessRpc,
         PendingInputReservations, PositionalParams, Route,
         POOL_REJECTED_TRANSACTION_BY_MIN_FEE_RATE, TRANSACTION_FAILED_TO_RESOLVE,
@@ -2341,6 +2365,19 @@ mod tests {
         assert_eq!(indexed_tip_number(121, &scripts), 114);
         assert_eq!(indexed_tip_number(121, &[]), 121);
         assert_eq!(indexed_tip_number(121, &[status(script(3), 130)]), 121);
+    }
+
+    #[test]
+    fn required_script_target_tip_enforces_lag_tolerance_instead_of_no_op_self_target() {
+        let lagging = vec![status(script(1), 120), status(script(2), 110)];
+        assert_eq!(required_script_target_tip(121, &lagging, 0), 121);
+        assert_eq!(required_script_target_tip(121, &lagging, 6), 115);
+
+        let within_tolerance = vec![status(script(1), 120), status(script(2), 118)];
+        assert_eq!(required_script_target_tip(121, &within_tolerance, 6), 118);
+
+        let near_genesis = vec![status(script(1), 0)];
+        assert_eq!(required_script_target_tip(3, &near_genesis, 6), 0);
     }
 
     #[test]

@@ -424,7 +424,7 @@ fn unix_time_millis() -> u64 {
         .as_millis() as u64
 }
 
-fn current_ckb_readiness(handle: &FiberHandle) -> CkbReadiness {
+async fn current_ckb_readiness(handle: &FiberHandle) -> CkbReadiness {
     #[cfg(feature = "disable-ckb-rpc")]
     let mut readiness = if let Some(local_ckb) = handle.ckb_monitor.as_ref() {
         let (tip_block_number, tip_timestamp_millis, indexed_block_number) =
@@ -437,22 +437,18 @@ fn current_ckb_readiness(handle: &FiberHandle) -> CkbReadiness {
             local_ckb.operational_lag_tolerance(),
         )
     } else {
-        handle
-            .runtime_handle
-            .block_on(query_ckb_readiness(&handle.ckb_config))
+        query_ckb_readiness(&handle.ckb_config).await
     };
     #[cfg(not(feature = "disable-ckb-rpc"))]
-    let mut readiness = handle
-        .runtime_handle
-        .block_on(query_ckb_readiness(&handle.ckb_config));
+    let mut readiness = query_ckb_readiness(&handle.ckb_config).await;
     if let Ok(mut estimator) = handle.ckb_sync_estimator.lock() {
         readiness.wait_estimate = estimator.observe(&readiness, Instant::now());
     }
     readiness
 }
 
-fn ensure_ckb_ready(handle: &FiberHandle) -> native::Result<()> {
-    let readiness = current_ckb_readiness(handle);
+async fn ensure_ckb_ready(handle: &FiberHandle) -> native::Result<()> {
+    let readiness = current_ckb_readiness(handle).await;
     if readiness.ready {
         return Ok(());
     }
@@ -1765,7 +1761,7 @@ pub unsafe extern "C" fn fiber_ckb_readiness(
         let handle = checked_handle(handle)?;
         prepare_out_string(out_json)?;
 
-        let readiness = handle.ckb_readiness();
+        let readiness = handle.runtime_handle.block_on(handle.ckb_readiness());
         write_serializable_out(out_json, &readiness)?;
 
         Ok(FiberFfiStatus::Ok)
@@ -4145,6 +4141,28 @@ mod ckb_readiness_tests {
 
         assert_eq!(estimate.upper_seconds, 120);
         assert_eq!(estimate.confidence, "stalled");
+    }
+
+    #[test]
+    fn query_ckb_readiness_completes_inside_tokio_runtime() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+
+        let mut ckb_config = CkbConfig::from(<CkbConfig as ClapSerde>::Opt::default());
+        ckb_config.rpc_url = format!("http://{addr}");
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let readiness = runtime.block_on(query_ckb_readiness(&ckb_config));
+
+        assert!(!readiness.ready);
+        assert!(readiness
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("failed to query CKB chain tip")));
     }
 }
 
