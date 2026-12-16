@@ -42,8 +42,9 @@ ckb-network = { version = "=1.1.0", optional = true }
 ckb-resource = "1"
 ckb-rocksdb = { version = "=0.21.1", default-features = false, features = ["portable"], optional = true }
 ckb-stop-handler = { version = "=1.1.0", optional = true }
-fnn = { git = "https://github.com/nervosnetwork/fiber.git", tag = "v0.9.0-rc2" }
+fnn = { git = "https://github.com/chukwuma619/fiber.git", rev = "76e4ccf2cbfd15f7e7f739b28bdb7bb11fa3b94f", default-features = false }
 hex = "0.4"
+http = "1"
 clap-serde-derive = "0.2.1"
 jsonrpc-core = { version = "18", optional = true }
 jsonrpc-http-server = { version = "18", optional = true }
@@ -52,7 +53,7 @@ ractor = { version = "0.15", features = ["async-trait"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml = "0.9.32"
-tentacle = "0.7.5"
+tentacle = "0.7.8"
 tokio = { version = "1", features = [
     "rt-multi-thread",
     "sync",
@@ -61,3 +62,7 @@ tokio = { version = "1", features = [
 tokio-util = "0.7"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[lints.clippy]
+large_enum_variant = "allow"
+missing_safety_doc = "allow"

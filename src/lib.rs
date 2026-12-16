@@ -22,7 +22,11 @@ use fnn::{
         CkbChainActor, CkbConfig,
     },
     fiber::{graph::NetworkGraph, network::init_chain_hash},
-    fiber::{NetworkActorCommand, NetworkActorMessage},
+    fiber::{NetworkActorMessage, PublicNetworkCommand},
+    rpc::{
+        channel::ChannelRpcServer as _, invoice::InvoiceRpcServer as _,
+        payment::PaymentRpcServer as _,
+    },
     start_network, Config, FiberConfig, NetworkServiceEvent,
 };
 use ractor::{Actor, ActorRef};
@@ -929,7 +933,7 @@ pub unsafe extern "C" fn fiber_get_invoice(
         prepare_out_string(out_json)?;
 
         let params = required_hash_param("payment_hash", payment_hash)?;
-        let params = deserialize_value::<fnn::rpc::invoice::InvoiceParams>(params)?;
+        let params = deserialize_value::<fnn::rpc::invoice::GetInvoiceParams>(params)?;
         let response = handle
             .runtime_handle
             .block_on(call_get_invoice(handle, params))?;
@@ -1112,10 +1116,12 @@ fn parse_config_from_path(
         fiber,
         disabled_fiber,
         cch: None,
+        lsp: None,
         rpc: None,
         ckb,
         base_dir,
         check_validate: false,
+        restore: None,
     };
 
     #[cfg(feature = "ckb-light-client")]
@@ -1191,6 +1197,8 @@ async fn start_node(
 
     let store = fnn::store::open_store_with_migration(
         fiber_config.store_path(),
+        fiber_config.store_sync_writes(),
+        fiber_config.store_channel_cache_capacity(),
         Box::new(ffi_confirm),
         Box::new(ffi_progress),
     )
@@ -1262,8 +1270,10 @@ async fn start_node(
         .get_default_funding_lock_script()
         .map_err(|err| format!("failed to get default funding lock script: {err}"))?;
 
+    let signing_events = fnn::signing::SigningEvents::default();
     let chain_client = CkbRpcClient::new(&ckb_config);
     let network_actor = start_network(
+        signing_events.channels(None),
         fiber_config.clone(),
         chain_client,
         ckb_chain_actor,
@@ -1271,6 +1281,7 @@ async fn start_node(
         root_tracker.clone(),
         root_actor.get_cell(),
         store.clone(),
+        None,
         network_graph,
         default_shutdown_script,
     )
@@ -1282,7 +1293,7 @@ async fn start_node(
     } else {
         let actor = Actor::spawn_linked(
             Some("watchtower".to_string()),
-            WatchtowerActor::new(store.clone()),
+            WatchtowerActor::new(store.clone()).with_signing_events(signing_events),
             ckb_config,
             root_actor.get_cell(),
         )
@@ -1345,7 +1356,8 @@ enum ConnectPeerCommand {
 async fn call_node_info(
     actor: ActorRef<NetworkActorMessage>,
 ) -> std::result::Result<fnn::fiber::network::NodeInfoResponse, String> {
-    let message = |reply| NetworkActorMessage::Command(NetworkActorCommand::NodeInfo((), reply));
+    let message =
+        |reply| NetworkActorMessage::new_command(PublicNetworkCommand::NodeInfo((), reply));
     match ractor::call!(actor, message) {
         Ok(result) => result,
         Err(err) => Err(err.to_string()),
@@ -1355,7 +1367,8 @@ async fn call_node_info(
 async fn call_list_peers(
     actor: ActorRef<NetworkActorMessage>,
 ) -> std::result::Result<Vec<fnn::fiber::network::PeerInfo>, String> {
-    let message = |reply| NetworkActorMessage::Command(NetworkActorCommand::ListPeers((), reply));
+    let message =
+        |reply| NetworkActorMessage::new_command(PublicNetworkCommand::ListPeers((), reply));
     match ractor::call!(actor, message) {
         Ok(result) => result,
         Err(err) => Err(err.to_string()),
@@ -1369,7 +1382,7 @@ async fn call_connect_peer(
     match command {
         ConnectPeerCommand::Address { address, save } => {
             let message = |reply| {
-                NetworkActorMessage::Command(NetworkActorCommand::ConnectPeer(
+                NetworkActorMessage::new_command(PublicNetworkCommand::ConnectPeer(
                     address,
                     save,
                     fnn::fiber::network::PeerConnectSource::Manual,
@@ -1383,7 +1396,7 @@ async fn call_connect_peer(
         }
         ConnectPeerCommand::Pubkey { pubkey, addr_type } => {
             let message = |reply| {
-                NetworkActorMessage::Command(NetworkActorCommand::ConnectPeerWithPubkey(
+                NetworkActorMessage::new_command(PublicNetworkCommand::ConnectPeerWithPubkey(
                     pubkey,
                     addr_type,
                     fnn::fiber::network::PeerConnectSource::Manual,
@@ -1403,7 +1416,7 @@ async fn call_disconnect_peer(
     pubkey: fnn::fiber_types::Pubkey,
 ) -> std::result::Result<(), String> {
     let message = |reply| {
-        NetworkActorMessage::Command(NetworkActorCommand::DisconnectPeer(
+        NetworkActorMessage::new_command(PublicNetworkCommand::DisconnectPeer(
             pubkey,
             fnn::fiber::network::PeerDisconnectReason::Requested,
             Some(reply),
@@ -1420,7 +1433,7 @@ async fn call_open_channel(
     params: fnn::rpc::channel::OpenChannelParams,
 ) -> FfiCallResult<fnn::rpc::channel::OpenChannelResult> {
     channel_rpc(handle)
-        .open_channel(params)
+        .open_channel(&http::Extensions::new(), params)
         .await
         .map_err(rpc_ffi_error)
 }
@@ -1430,7 +1443,7 @@ async fn call_accept_channel(
     params: fnn::rpc::channel::AcceptChannelParams,
 ) -> FfiCallResult<fnn::rpc::channel::AcceptChannelResult> {
     channel_rpc(handle)
-        .accept_channel(params)
+        .accept_channel(&http::Extensions::new(), params)
         .await
         .map_err(rpc_ffi_error)
 }
@@ -1440,7 +1453,7 @@ async fn call_abandon_channel(
     params: fnn::rpc::channel::AbandonChannelParams,
 ) -> FfiCallResult<()> {
     channel_rpc(handle)
-        .abandon_channel(params)
+        .abandon_channel(&http::Extensions::new(), params)
         .await
         .map_err(rpc_ffi_error)
 }
@@ -1450,7 +1463,7 @@ async fn call_list_channels(
     params: fnn::rpc::channel::ListChannelsParams,
 ) -> FfiCallResult<fnn::rpc::channel::ListChannelsResult> {
     channel_rpc(handle)
-        .list_channels(params)
+        .list_channels(&http::Extensions::new(), params)
         .await
         .map_err(rpc_ffi_error)
 }
@@ -1460,7 +1473,7 @@ async fn call_shutdown_channel(
     params: fnn::rpc::channel::ShutdownChannelParams,
 ) -> FfiCallResult<()> {
     channel_rpc(handle)
-        .shutdown_channel(params)
+        .shutdown_channel(&http::Extensions::new(), params)
         .await
         .map_err(rpc_ffi_error)
 }
@@ -1470,7 +1483,7 @@ async fn call_update_channel(
     params: fnn::rpc::channel::UpdateChannelParams,
 ) -> FfiCallResult<()> {
     channel_rpc(handle)
-        .update_channel(params)
+        .update_channel(&http::Extensions::new(), params)
         .await
         .map_err(rpc_ffi_error)
 }
@@ -1480,7 +1493,7 @@ async fn call_open_channel_with_external_funding(
     params: fnn::rpc::channel::OpenChannelWithExternalFundingParams,
 ) -> FfiCallResult<fnn::rpc::channel::OpenChannelWithExternalFundingResult> {
     channel_rpc(handle)
-        .open_channel_with_external_funding(params)
+        .open_channel_with_external_funding(&http::Extensions::new(), params)
         .await
         .map_err(rpc_ffi_error)
 }
@@ -1490,7 +1503,7 @@ async fn call_submit_signed_funding_tx(
     params: fnn::rpc::channel::SubmitSignedFundingTxParams,
 ) -> FfiCallResult<fnn::rpc::channel::SubmitSignedFundingTxResult> {
     channel_rpc(handle)
-        .submit_signed_funding_tx(params)
+        .submit_signed_funding_tx(&http::Extensions::new(), params)
         .await
         .map_err(rpc_ffi_error)
 }
@@ -1500,7 +1513,7 @@ async fn call_send_payment(
     params: fnn::rpc::payment::SendPaymentCommandParams,
 ) -> FfiCallResult<fnn::rpc::payment::GetPaymentCommandResult> {
     payment_rpc(handle)
-        .send_payment(params)
+        .send_payment(&http::Extensions::new(), params)
         .await
         .map_err(rpc_ffi_error)
 }
@@ -1510,7 +1523,7 @@ async fn call_get_payment(
     params: fnn::rpc::payment::GetPaymentCommandParams,
 ) -> FfiCallResult<fnn::rpc::payment::GetPaymentCommandResult> {
     payment_rpc(handle)
-        .get_payment(params)
+        .get_payment(&http::Extensions::new(), params)
         .await
         .map_err(rpc_ffi_error)
 }
@@ -1520,7 +1533,7 @@ async fn call_list_payments(
     params: fnn::rpc::payment::ListPaymentsParams,
 ) -> FfiCallResult<fnn::rpc::payment::ListPaymentsResult> {
     payment_rpc(handle)
-        .list_payments(params)
+        .list_payments(&http::Extensions::new(), params)
         .await
         .map_err(rpc_ffi_error)
 }
@@ -1530,7 +1543,7 @@ async fn call_build_router(
     params: fnn::rpc::payment::BuildRouterParams,
 ) -> FfiCallResult<fnn::rpc::payment::BuildPaymentRouterResult> {
     payment_rpc(handle)
-        .build_router(params)
+        .build_router(&http::Extensions::new(), params)
         .await
         .map_err(rpc_ffi_error)
 }
@@ -1540,7 +1553,7 @@ async fn call_send_payment_with_router(
     params: fnn::rpc::payment::SendPaymentWithRouterParams,
 ) -> FfiCallResult<fnn::rpc::payment::GetPaymentCommandResult> {
     payment_rpc(handle)
-        .send_payment_with_router(params)
+        .send_payment_with_router(&http::Extensions::new(), params)
         .await
         .map_err(rpc_ffi_error)
 }
@@ -1550,7 +1563,7 @@ async fn call_new_invoice(
     params: fnn::rpc::invoice::NewInvoiceParams,
 ) -> FfiCallResult<fnn::rpc::invoice::InvoiceResult> {
     invoice_rpc(handle)
-        .new_invoice(params)
+        .new_invoice(&http::Extensions::new(), params)
         .await
         .map_err(rpc_ffi_error)
 }
@@ -1567,10 +1580,10 @@ async fn call_parse_invoice(
 
 async fn call_get_invoice(
     handle: &FiberHandle,
-    params: fnn::rpc::invoice::InvoiceParams,
+    params: fnn::rpc::invoice::GetInvoiceParams,
 ) -> FfiCallResult<fnn::rpc::invoice::GetInvoiceResult> {
     invoice_rpc(handle)
-        .get_invoice(params)
+        .get_invoice(&http::Extensions::new(), params)
         .await
         .map_err(rpc_ffi_error)
 }
@@ -1580,7 +1593,7 @@ async fn call_cancel_invoice(
     params: fnn::rpc::invoice::InvoiceParams,
 ) -> FfiCallResult<fnn::rpc::invoice::GetInvoiceResult> {
     invoice_rpc(handle)
-        .cancel_invoice(params)
+        .cancel_invoice(&http::Extensions::new(), params)
         .await
         .map_err(rpc_ffi_error)
 }
@@ -1590,7 +1603,7 @@ async fn call_settle_invoice(
     params: fnn::rpc::invoice::SettleInvoiceParams,
 ) -> FfiCallResult<fnn::rpc::invoice::SettleInvoiceResult> {
     invoice_rpc(handle)
-        .settle_invoice(params)
+        .settle_invoice(&http::Extensions::new(), params)
         .await
         .map_err(rpc_ffi_error)
 }
@@ -1741,6 +1754,10 @@ fn event_to_json(event: &NetworkServiceEvent) -> serde_json::Value {
             "kind": "ChannelAbandon",
             "channel_id": hash_to_hex(channel_id),
         }),
+        NetworkServiceEvent::PendingChannelOfferExpired(channel_id) => json!({
+            "kind": "PendingChannelOfferExpired",
+            "channel_id": hash_to_hex(channel_id),
+        }),
         NetworkServiceEvent::ChannelFundingAborted(channel_id) => json!({
             "kind": "ChannelFundingAborted",
             "channel_id": hash_to_hex(channel_id),
@@ -1757,7 +1774,7 @@ fn event_to_json(event: &NetworkServiceEvent) -> serde_json::Value {
             "channel_id": hash_to_hex(channel_id),
             "redacted": true,
         }),
-        NetworkServiceEvent::LocalCommitmentSigned(channel_id, _) => json!({
+        NetworkServiceEvent::LocalCommitmentSigned(channel_id, ..) => json!({
             "kind": "LocalCommitmentSigned",
             "channel_id": hash_to_hex(channel_id),
             "redacted": true,
@@ -1797,20 +1814,16 @@ fn forward_event_to_actor(
             _peer_id,
             channel_id,
             funding_udt_type_script,
-            local_settlement_key,
-            remote_settlement_key,
-            local_funding_pubkey,
-            remote_funding_pubkey,
+            keys,
             remote_settlement_data,
+            channel_features,
         ) => {
             let _ = watchtower_actor.send_message(WatchtowerMessage::CreateChannel(
                 channel_id,
                 funding_udt_type_script,
-                local_settlement_key,
-                remote_settlement_key,
-                local_funding_pubkey,
-                remote_funding_pubkey,
+                keys,
                 remote_settlement_data,
+                channel_features,
             ));
         }
         NetworkServiceEvent::ChannelClosed(_, channel_id, _)
@@ -1840,10 +1853,13 @@ fn forward_event_to_actor(
                 settlement_data,
             ));
         }
-        NetworkServiceEvent::LocalCommitmentSigned(channel_id, settlement_data) => {
-            let _ = watchtower_actor.send_message(
-                WatchtowerMessage::UpdatePendingRemoteSettlement(channel_id, settlement_data),
-            );
+        NetworkServiceEvent::LocalCommitmentSigned(channel_id, number, settlement_data) => {
+            let _ =
+                watchtower_actor.send_message(WatchtowerMessage::UpdatePendingRemoteSettlement(
+                    channel_id,
+                    number,
+                    settlement_data,
+                ));
         }
         NetworkServiceEvent::PreimageCreated(payment_hash, preimage) => {
             let _ = watchtower_actor

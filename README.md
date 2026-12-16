@@ -39,10 +39,10 @@ The original crate depended on `fnn` through the fiber workspace path:
 fnn = { path = "../fiber-lib" }
 ```
 
-This standalone repository now depends on the upstream fiber repository instead:
+This standalone repository pins the public JIT-enabled Fiber fork commit:
 
 ```toml
-fnn = { git = "https://github.com/nervosnetwork/fiber.git", branch = "develop" }
+fnn = { git = "https://github.com/chukwuma619/fiber.git", rev = "76e4ccf2cbfd15f7e7f739b28bdb7bb11fa3b94f", default-features = false }
 ```
 
 If the FFI implementation needs APIs that only exist in a fork or local branch, point this dependency to that fork/branch/revision.
