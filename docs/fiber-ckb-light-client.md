@@ -1,80 +1,80 @@
-# 让 Fiber 跑在客户端：Fiber + CKB Light Client 集成探索
+# Running Fiber on the Client: Exploring Fiber + CKB Light Client Integration
 
-> 状态：文章大纲，待确认后展开。
+> Status: Article outline, pending review before expansion.
 >
-> 定位：介绍一种让 Fiber 与 CKB Light Client 一起运行在客户端上的探索性方案。重点说明思路、实现方式和当前限制，不将其描述为成熟的生产方案。
+> Scope: Introduces an exploratory design for running Fiber alongside a CKB Light Client on client devices. Focuses on rationale, architecture, and current limitations without presenting it as a production-ready solution.
 
-## 1. 背景：为什么要做这个
+## 1. Background: Why Do This
 
-- Fiber 对 CKB 全节点 RPC 有哪些依赖；
-- 为什么希望 Fiber 能运行在移动端、桌面端等客户端环境中；
-- 客户端运行全节点或长期依赖公共 RPC 存在的问题；
-- CKB Light Client 为什么可能成为 Fiber 的链上数据来源；
-- 本项目的目标是验证技术路径，而不是直接提供生产方案。
+- What dependencies Fiber has on CKB full-node RPC;
+- Why we want Fiber to run in client environments such as mobile and desktop;
+- Problems with running a full node on client devices or relying long-term on public RPCs;
+- Why CKB Light Client can serve as Fiber's source of on-chain data;
+- Project goal: validate the technical path rather than deliver a turnkey production solution directly.
 
-## 2. 方案简介
+## 2. Approach Overview
 
-- 在 `fiber-ffi` 中嵌入 CKB Light Client；
-- 在 Fiber 和 Light Client 之间增加一个本地 RPC 兼容层；
-- Fiber 保持现有调用方式，Light Client 负责同步和验证链上数据；
-- 采用“Prepare CKB → Start Fiber”的客户端启动流程；
-- 介绍方案的收益，以及首次同步、RPC 能力差异、移动端资源消耗等弊端；
-- 受性能影响，目前依旧有部分功能需要使用线上RPC
-- 说明当前实现仍存在工程折中，尚未经过完整生产场景验证。
+- Embed CKB Light Client inside `fiber-ffi`;
+- Add a local RPC compatibility layer between Fiber and Light Client;
+- Keep Fiber's existing call patterns unchanged while Light Client handles syncing and verifying on-chain data;
+- Adopt a "Prepare CKB -> Start Fiber" client startup lifecycle;
+- Cover benefits alongside trade-offs such as initial sync time, RPC capability differences, and mobile resource usage;
+- Explain why performance constraints still require an optional online RPC reference for certain edge cases;
+- Clarify engineering compromises in the current implementation and that it has not yet undergone full production validation.
 
-## 3. 具体实现：Fiber 如何连接 Light Client
+## 3. Implementation Details: How Fiber Connects to Light Client
 
-- `fiber-ffi` 如何启动、持有和停止 Light Client；
-- 如何连接 CKB peers、验证链头并同步 Fiber 需要的 scripts；
-- 本地 RPC 网关如何把 Light Client 数据转换成 Fiber 需要的 CKB RPC；
-- Fiber 启动时如何改用本地网关，以及完整的 Prepare/Start 生命周期；
-- 钱包历史扫描起点、数据 readiness、交易验证和广播的处理方式；
-- 双方出资时，对端 funding input 未被本地跟踪的问题及当前方案。
+- How `fiber-ffi` starts, owns, and stops the Light Client;
+- How it connects to CKB peers, verifies headers, and syncs scripts required by Fiber;
+- How the local RPC gateway translates Light Client data into CKB RPC responses expected by Fiber;
+- How Fiber switches to the local gateway at startup and the full Prepare/Cancel/Start/Stop lifecycle;
+- How wallet history start height discovery, data readiness, transaction verification, and broadcast are handled;
+- How untracked peer funding inputs during dual-funded opens are addressed today.
 
-## 4. fiber-demo-cli 的使用
+## 4. Using `fiber-demo-cli`
 
-- `tools/fiber-demo-cli` 的用途、编译方式和必要配置；
-- 如何通过 `rlib` 和 `fiber_ffi::native::FiberNode` 类型化接口嵌入 Fiber；
-- 首次运行时如何获取 Funding 地址和发现钱包历史扫描起点；
-- 如何 Prepare CKB、观察同步进度并启动 Fiber；
-- 如何查询 readiness、余额和节点状态；
-- 如何复用已经保存的 Light Client 数据再次启动；
-- 这个示例目前能够证明什么、不能证明什么。
+- Purpose, build flags, and required config for `tools/fiber-demo-cli`;
+- Embedding Fiber via `rlib` and the typed `fiber_ffi::native::FiberNode` interface;
+- Deriving the Funding address and discovering the wallet history scan start height on first run;
+- Preparing CKB, monitoring sync progress (or cancelling preparation if needed), and starting Fiber;
+- Checking readiness, balances, and node status;
+- Reusing persisted Light Client data on subsequent restarts;
+- What this demo currently proves—and what it does not yet prove.
 
-## 5. 测试
+## 5. Testing
 
-- 当前单元测试和 E2E smoke test 的覆盖范围；
-- 如何使用多个 CKB peers 验证链头同步和脚本扫描；
-- 如何证明 Fiber 启动不依赖配置中的完整节点 HTTP RPC；
-- 当前已经覆盖的 Prepare/Start/Query/Stop 生命周期；
-- 尚待覆盖的通道开关、双方出资、链重组、异常恢复和长期运行测试。
+- Coverage of current unit tests and the E2E smoke test;
+- Using multiple CKB peers to verify header sync and script scanning;
+- Proving Fiber startup does not depend on the full-node HTTP RPC configured in `ckb.rpc_url`;
+- Existing lifecycle coverage (`Prepare` / `Cancel` / `Start` / `Query` / `Stop`);
+- Remaining test coverage needed: channel open/close, dual funding, chain reorgs, failure recovery, and long-running soak tests.
 
-## 6. 遇到的问题与未来优化
+## 6. Challenges and Future Improvements
 
-### 6.1 当前遇到的问题
+### 6.1 Current Challenges
 
-- Light Client 不能直接覆盖 Fiber 使用的全部 CKB RPC；
-- “数据不存在”和“数据尚未同步”难以用传统 RPC 语义表达；
-- 钱包历史扫描时间与安全性的平衡；
-- Fiber RPC 超时与 Light Client 按需同步之间的矛盾；
-- 双方出资、交易广播状态和客户端生命周期等边界问题。
+- Light Client cannot directly cover every CKB RPC used by Fiber;
+- "Data does not exist" vs. "data not yet synced" is hard to express cleanly under traditional RPC semantics;
+- Balancing wallet history scan duration against completeness/safety;
+- Tension between Fiber's RPC timeouts and Light Client's on-demand fetching;
+- Edge cases around dual funding, transaction broadcast status semantics, and client lifecycle management.
 
-### 6.2 Fiber 侧可以优化的方向
+### 6.2 Potential Improvements on the Fiber Side
 
-- 将 CKB 数据访问抽象为可替换的数据源；
-- 让 Fiber 能感知 Light Client 的同步进度和 readiness；
-- 提供更适合客户端的异步启动和状态反馈；
-- 优化双方出资和交易状态相关流程。
+- Abstract CKB chain data access behind a pluggable data-source trait;
+- Make Fiber aware of Light Client sync progress and readiness;
+- Provide startup flows and status feedback better suited for client apps;
+- Improve dual-funding and transaction tracking flows.
 
-### 6.3 CKB Light Client 侧可以优化的方向
+### 6.3 Potential Improvements on the CKB Light Client Side
 
-- 提供更稳定、易嵌入的 Rust 库接口和生命周期管理；
-- 提供更明确的脚本同步范围和 readiness 状态；
-- 改进按需数据获取、交易广播和超时控制；
-- 优化移动端连接、存储、流量、耗电和后台恢复。
+- Provide more stable, embeddable Rust library APIs and per-instance lifecycle management;
+- Expose clearer script sync coverage ranges and readiness state;
+- Improve on-demand fetching, transaction relay diagnostics, and timeout controls;
+- Optimize mobile peer management, storage, bandwidth, battery consumption, and background recovery.
 
-### 6.4 后续工作
+### 6.4 Next Steps
 
-- 补充真实通道流程、链重组和异常恢复测试；
-- 测量移动端启动时间、存储、流量、内存和耗电；
-- 明确哪些问题由适配层解决，哪些应推动 Fiber 或 CKB Light Client 上游改进。
+- Add full E2E tests for real channel lifecycles, chain reorgs, and failure recovery;
+- Measure mobile startup time, disk usage, bandwidth, memory, and battery impact;
+- Clarify which issues belong in the FFI adapter layer versus upstream Fiber or CKB Light Client improvements.
