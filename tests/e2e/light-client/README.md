@@ -25,7 +25,7 @@ host's AVX2/BMI instruction set.
 
 ## Prerequisites
 
-- Rust 1.93.0, as selected by this repository's `rust-toolchain.toml`.
+- Rust 1.95.0, as selected by this repository's `rust-toolchain.toml`.
 - `ckb`, `ckb-cli`, `curl`, `nc`, `pkill`, Python 3, and a C compiler.
 - A Fiber checkout with `tests/deploy` and `tests/nodes`. By default the harness
   uses the sibling directory `../fiber`.

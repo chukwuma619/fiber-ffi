@@ -1,0 +1,32 @@
+name: Bug report
+description: Report a bug in fiber-ffi, the C ABI, or the embedded CKB Light Client
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Description
+      description: Clear description of what happened and what you expected to happen.
+    validations:
+      required: true
+  - type: input
+    id: features
+    attributes:
+      label: Cargo features & target
+      description: e.g. `--no-default-features --features sqlite,disable-ckb-rpc,light-client-sqlite` on `aarch64-linux-android`
+      placeholder: "default / aarch64-apple-ios / x86_64-unknown-linux-gnu"
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce
+      description: Minimal config, C/Rust snippet, or command output (with secrets redacted).
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs / error output
+      render: text

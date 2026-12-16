@@ -1,0 +1,92 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-linux:
+    name: Build Linux cdylib (x86_64)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dsherret/rust-toolchain-file@v1
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked -p fiber-ffi --no-default-features --features sqlite,ckb-light-client-portable
+      - run: |
+          mkdir -p dist/linux-x86_64/include
+          cp target/release/libfiber_ffi.so dist/linux-x86_64/
+          cp crates/fiber-ffi/include/fiber_ffi.h dist/linux-x86_64/include/
+          tar -C dist -czf fiber-ffi-${{ github.ref_name }}-linux-x86_64.tar.gz linux-x86_64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fiber-ffi-linux-x86_64
+          path: fiber-ffi-${{ github.ref_name }}-linux-x86_64.tar.gz
+
+  build-macos:
+    name: Build macOS & iOS dylibs (arm64)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dsherret/rust-toolchain-file@v1
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked -p fiber-ffi --no-default-features --features sqlite,ckb-light-client-portable
+      - run: make build-ios build-ios-sim
+      - run: |
+          mkdir -p dist/darwin-arm64/include dist/ios-arm64/include dist/ios-sim-arm64/include
+          cp target/release/libfiber_ffi.dylib dist/darwin-arm64/
+          cp crates/fiber-ffi/include/fiber_ffi.h dist/darwin-arm64/include/
+          cp target/aarch64-apple-ios/release/libfiber_ffi.dylib dist/ios-arm64/
+          cp crates/fiber-ffi/include/fiber_ffi.h dist/ios-arm64/include/
+          cp target/aarch64-apple-ios-sim/release/libfiber_ffi.dylib dist/ios-sim-arm64/
+          cp crates/fiber-ffi/include/fiber_ffi.h dist/ios-sim-arm64/include/
+          tar -C dist -czf fiber-ffi-${{ github.ref_name }}-darwin-arm64.tar.gz darwin-arm64
+          tar -C dist -czf fiber-ffi-${{ github.ref_name }}-ios-arm64.tar.gz ios-arm64
+          tar -C dist -czf fiber-ffi-${{ github.ref_name }}-ios-sim-arm64.tar.gz ios-sim-arm64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fiber-ffi-apple
+          path: fiber-ffi-${{ github.ref_name }}-*.tar.gz
+
+  build-android:
+    name: Build Android cdylib (arm64-v8a)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dsherret/rust-toolchain-file@v1
+      - uses: Swatinem/rust-cache@v2
+      - run: |
+          export ANDROID_NDK_HOME="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
+          test -n "$ANDROID_NDK_HOME"
+          make build-android
+          mkdir -p dist/android-arm64-v8a/include
+          cp target/aarch64-linux-android/release/libfiber_ffi.so dist/android-arm64-v8a/
+          cp crates/fiber-ffi/include/fiber_ffi.h dist/android-arm64-v8a/include/
+          tar -C dist -czf fiber-ffi-${{ github.ref_name }}-android-arm64-v8a.tar.gz android-arm64-v8a
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fiber-ffi-android
+          path: fiber-ffi-${{ github.ref_name }}-android-arm64-v8a.tar.gz
+
+  publish:
+    needs: [build-linux, build-macos, build-android]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            artifacts/*.tar.gz
+            crates/fiber-ffi/include/fiber_ffi.h
+          generate_release_notes: true

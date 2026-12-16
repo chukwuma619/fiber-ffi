@@ -14,7 +14,7 @@ CKB_KEY := $(CKB_DATA_DIR)/key
 DEMO_SECRET_KEY_PASSWORD ?= fiber-ffi-c-demo-password
 DEMO_ARGS ?= --data "$(DATA_DIR)"
 
-CPPFLAGS += -I$(ROOT_DIR)/include
+CPPFLAGS += -I$(ROOT_DIR)/crates/fiber-ffi/include
 CFLAGS ?= -O2 -g
 CFLAGS += -std=c11 -Wall -Wextra -Wpedantic -pthread
 LDLIBS += -L$(LIB_DIR) -lfiber_ffi
@@ -55,12 +55,12 @@ $(CKB_KEY):
 
 library:
 	cd $(ROOT_DIR) && CARGO_TARGET_DIR=$(CARGO_TARGET_DIR) $(CARGO) build \
-		--release --locked --no-default-features --features "$(FIBER_FEATURES)"
+		--release --locked -p fiber-ffi --no-default-features --features "$(FIBER_FEATURES)"
 
 $(BUILD_DIR):
 	mkdir -p $@
 
-$(BINARY): main.c $(ROOT_DIR)/include/fiber_ffi.h library | $(BUILD_DIR)
+$(BINARY): main.c $(ROOT_DIR)/crates/fiber-ffi/include/fiber_ffi.h library | $(BUILD_DIR)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $< $(LDFLAGS) $(RPATH) $(LDLIBS) -o $@
 
 run: all

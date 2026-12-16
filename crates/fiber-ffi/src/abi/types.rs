@@ -1,7 +1,7 @@
 //! C-compatible types exposed by the Fiber FFI.
 //!
 //! Keeping the ABI declarations separate from runtime behavior makes it easier
-//! to compare these layouts with `include/fiber_ffi.h`.
+//! to compare these layouts with `crates/fiber-ffi/include/fiber_ffi.h`.
 
 use std::os::raw::{c_char, c_void};
 
@@ -60,22 +60,22 @@ pub struct FiberU128 {
 }
 
 pub type FiberInvoiceCurrency = i32;
-pub(super) const FIBER_INVOICE_CURRENCY_DEFAULT: FiberInvoiceCurrency = 0;
-pub(super) const FIBER_INVOICE_CURRENCY_FIBB: FiberInvoiceCurrency = 1;
-pub(super) const FIBER_INVOICE_CURRENCY_FIBT: FiberInvoiceCurrency = 2;
-pub(super) const FIBER_INVOICE_CURRENCY_FIBD: FiberInvoiceCurrency = 3;
+pub const FIBER_INVOICE_CURRENCY_DEFAULT: FiberInvoiceCurrency = 0;
+pub const FIBER_INVOICE_CURRENCY_FIBB: FiberInvoiceCurrency = 1;
+pub const FIBER_INVOICE_CURRENCY_FIBT: FiberInvoiceCurrency = 2;
+pub const FIBER_INVOICE_CURRENCY_FIBD: FiberInvoiceCurrency = 3;
 
 pub type FiberHashAlgorithm = i32;
-pub(super) const FIBER_HASH_ALGORITHM_DEFAULT: FiberHashAlgorithm = 0;
-pub(super) const FIBER_HASH_ALGORITHM_CKB_HASH: FiberHashAlgorithm = 1;
-pub(super) const FIBER_HASH_ALGORITHM_SHA256: FiberHashAlgorithm = 2;
+pub const FIBER_HASH_ALGORITHM_DEFAULT: FiberHashAlgorithm = 0;
+pub const FIBER_HASH_ALGORITHM_CKB_HASH: FiberHashAlgorithm = 1;
+pub const FIBER_HASH_ALGORITHM_SHA256: FiberHashAlgorithm = 2;
 
 pub type FiberPaymentStatusFilter = i32;
-pub(super) const FIBER_PAYMENT_STATUS_FILTER_ALL: FiberPaymentStatusFilter = 0;
-pub(super) const FIBER_PAYMENT_STATUS_FILTER_CREATED: FiberPaymentStatusFilter = 1;
-pub(super) const FIBER_PAYMENT_STATUS_FILTER_INFLIGHT: FiberPaymentStatusFilter = 2;
-pub(super) const FIBER_PAYMENT_STATUS_FILTER_SUCCESS: FiberPaymentStatusFilter = 3;
-pub(super) const FIBER_PAYMENT_STATUS_FILTER_FAILED: FiberPaymentStatusFilter = 4;
+pub const FIBER_PAYMENT_STATUS_FILTER_ALL: FiberPaymentStatusFilter = 0;
+pub const FIBER_PAYMENT_STATUS_FILTER_CREATED: FiberPaymentStatusFilter = 1;
+pub const FIBER_PAYMENT_STATUS_FILTER_INFLIGHT: FiberPaymentStatusFilter = 2;
+pub const FIBER_PAYMENT_STATUS_FILTER_SUCCESS: FiberPaymentStatusFilter = 3;
+pub const FIBER_PAYMENT_STATUS_FILTER_FAILED: FiberPaymentStatusFilter = 4;
 
 #[repr(C)]
 pub struct FiberOpenChannelOptions {

@@ -1,0 +1,19 @@
+name: Feature request
+description: Propose an improvement or new FFI / Light Client capability
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem / Use case
+      description: What problem does this solve for Rust, C, Android, or iOS embedders?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Outline the API, feature flag, or behavioral change you have in mind.
+    validations:
+      required: true

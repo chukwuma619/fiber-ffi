@@ -2,13 +2,12 @@
 
 use std::os::raw::c_char;
 
+use ckb_sdk::{Address as CkbAddress, AddressPayload as CkbAddressPayload};
 use serde::de::DeserializeOwned;
 use tentacle::utils::TransportType;
 
-use super::ffi_types::*;
-use super::{
-    ffi_error, optional_string, required_string, CkbAddress, CkbAddressPayload, FfiCallResult,
-};
+use super::types::*;
+use super::{ffi_error, optional_string, required_string, FfiCallResult};
 
 pub(super) fn open_channel_params_from_options(
     options: &FiberOpenChannelOptions,
@@ -832,9 +831,70 @@ pub(super) fn parse_addr_type(value: Option<&str>) -> FfiCallResult<Option<Trans
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::CString;
     use std::ptr;
 
+    use ckb_sdk::{Address as CkbAddress, AddressPayload as CkbAddressPayload, NetworkType};
+
     use super::*;
+
+    fn discovery_options() -> FiberCkbDiscoverHistoryStartBlockOptions {
+        FiberCkbDiscoverHistoryStartBlockOptions {
+            struct_size: std::mem::size_of::<FiberCkbDiscoverHistoryStartBlockOptions>() as u32,
+            flags: 0,
+            rpc_url: ptr::null(),
+            lock_args: ptr::null(),
+            pubkey: ptr::null(),
+            address: ptr::null(),
+            safety_blocks: 0,
+            has_safety_blocks: 0,
+            max_indexer_lag: 0,
+            has_max_indexer_lag: 0,
+        }
+    }
+
+    #[test]
+    fn discovery_wallet_identity_accepts_lock_args_pubkey_or_address() {
+        let secret_key = secp256k1::SecretKey::from_slice(&[1u8; 32]).unwrap();
+        let pubkey = secret_key.public_key(secp256k1::SECP256K1);
+        let payload = CkbAddressPayload::from_pubkey(&pubkey);
+        let lock_args = CString::new(format!("0x{}", hex::encode(payload.args()))).unwrap();
+        let pubkey = CString::new(hex::encode(pubkey.serialize())).unwrap();
+        let address =
+            CString::new(CkbAddress::new(NetworkType::Testnet, payload, true).to_string()).unwrap();
+
+        let mut by_lock_args = discovery_options();
+        by_lock_args.lock_args = lock_args.as_ptr();
+        let mut by_pubkey = discovery_options();
+        by_pubkey.pubkey = pubkey.as_ptr();
+        let mut by_address = discovery_options();
+        by_address.address = address.as_ptr();
+
+        let expected = funding_lock_from_discovery_options(&by_lock_args)
+            .unwrap_or_else(|err| panic!("{}", err.message));
+        assert_eq!(
+            funding_lock_from_discovery_options(&by_pubkey)
+                .unwrap_or_else(|err| panic!("{}", err.message)),
+            expected
+        );
+        assert_eq!(
+            funding_lock_from_discovery_options(&by_address)
+                .unwrap_or_else(|err| panic!("{}", err.message)),
+            expected
+        );
+    }
+
+    #[test]
+    fn discovery_wallet_identity_requires_exactly_one_input() {
+        let mut options = discovery_options();
+        assert!(funding_lock_from_discovery_options(&options).is_err());
+
+        let lock_args = CString::new("0x0000000000000000000000000000000000000000").unwrap();
+        let address = CString::new("ckt1qyqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqgp8n6a").unwrap();
+        options.lock_args = lock_args.as_ptr();
+        options.address = address.as_ptr();
+        assert!(funding_lock_from_discovery_options(&options).is_err());
+    }
 
     fn default_invoice_options() -> FiberNewInvoiceOptions {
         FiberNewInvoiceOptions {

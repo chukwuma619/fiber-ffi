@@ -1,0 +1,90 @@
+[package]
+name = "fiber-ffi"
+description = "Native Rust and C FFI wrapper for the Nervos Fiber Network node with optional embedded CKB Light Client"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+keywords = ["ckb", "nervos", "fiber", "ffi", "lightning"]
+categories = ["api-bindings", "cryptography::cryptocurrencies"]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = ["rocksdb", "watchtower"]
+ckb-light-client = ["disable-ckb-rpc"]
+disable-ckb-rpc = [
+    "dep:ckb-app-config",
+    "dep:ckb-async-runtime",
+    "dep:ckb-hash",
+    "dep:ckb-jsonrpc-types",
+    "dep:ckb-light-client-lib",
+    "dep:ckb-network",
+    "dep:ckb-stop-handler",
+    "dep:jsonrpc-core",
+    "dep:jsonrpc-http-server",
+]
+light-client-rocksdb = [
+    "disable-ckb-rpc",
+    "ckb-light-client-lib/rocksdb",
+]
+light-client-sqlite = [
+    "disable-ckb-rpc",
+    "ckb-light-client-lib/sqlite",
+]
+# ckb-light-client does not forward ckb-rocksdb's portable feature. This feature
+# unifies it explicitly for binaries that must run on a different CPU than the
+# build host, including the E2E harness and CI artifacts.
+ckb-light-client-portable = [
+    "light-client-rocksdb",
+    "fnn/portable",
+    "dep:ckb-rocksdb",
+]
+metrics = ["fnn/metrics"]
+portable = ["fnn/portable"]
+rocksdb = ["fnn/rocksdb", "ckb-light-client-lib?/rocksdb"]
+sqlite = ["fnn/sqlite"]
+watchtower = ["fnn/watchtower"]
+
+[dependencies]
+ckb-app-config = { version = "=1.3.1", optional = true }
+ckb-async-runtime = { version = "=1.1.1", optional = true }
+ckb-chain-spec = "1"
+ckb-hash = { version = "=1.1.1", optional = true }
+ckb-jsonrpc-types = { version = "=1.2.1", optional = true }
+ckb-light-client-lib = { git = "https://github.com/nervosnetwork/ckb-light-client.git", rev = "7e4ebf23adcb6fd338f77940a76651ace119b191", default-features = false, optional = true }
+ckb-network = { version = "=1.2.4", optional = true }
+ckb-resource = "1"
+ckb-rocksdb = { version = "=0.21.1", default-features = false, features = ["portable"], optional = true }
+ckb-sdk = "5"
+ckb-stop-handler = { version = "=1.1.1", optional = true }
+ckb-types = "=1.1.4"
+# Temporarily pinned to the JIT-enabled Fiber fork until those APIs are upstreamed to nervosnetwork/fiber.
+fnn = { git = "https://github.com/chukwuma619/fiber.git", rev = "76e4ccf2cbfd15f7e7f739b28bdb7bb11fa3b94f", default-features = false }
+hex = "0.4"
+http = "1"
+clap-serde-derive = "0.2.1"
+jsonrpc-core = { version = "18", optional = true }
+jsonrpc-http-server = { version = "18", optional = true }
+# Force vendored OpenSSL for transitive TLS dependencies in cross-compiled mobile builds.
+openssl = { version = "0.10", features = ["vendored"] }
+secp256k1 = { version = "0.30", features = ["global-context"] }
+ractor = { version = "0.15", features = ["async-trait"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9.32"
+tentacle = "0.7.8"
+tokio = { version = "1", features = [
+    "rt-multi-thread",
+    "sync",
+    "time",
+] }
+tokio-util = "0.7"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[lints.clippy]
+large_enum_variant = "allow"

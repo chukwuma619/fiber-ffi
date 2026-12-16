@@ -47,7 +47,7 @@ build-ios:
 		CARGO_TARGET_$${target_env}_LINKER="$$clang" \
 		OPENSSL_STATIC=1 \
 		RUSTFLAGS="$(IOS_RUSTFLAGS) -C link-arg=$$min_flag $${RUSTFLAGS:-}" \
-		$(CARGO) build --release --locked --target "$$target" --no-default-features --features "$(MOBILE_FEATURES)"
+		$(CARGO) build --release --locked -p fiber-ffi --target "$$target" --no-default-features --features "$(MOBILE_FEATURES)"
 
 build-ios-sim:
 	@set -e; \
@@ -77,11 +77,19 @@ build-ios-sim:
 		CARGO_TARGET_$${target_env}_LINKER="$$clang" \
 		OPENSSL_STATIC=1 \
 		RUSTFLAGS="$(IOS_RUSTFLAGS) -C link-arg=$$min_flag $${RUSTFLAGS:-}" \
-		$(CARGO) build --release --locked --target "$$target" --no-default-features --features "$(MOBILE_FEATURES)"
+		$(CARGO) build --release --locked -p fiber-ffi --target "$$target" --no-default-features --features "$(MOBILE_FEATURES)"
 
 build-android:
 	@set -e; \
+	if [ -z "$(ANDROID_NDK_HOME)" ]; then \
+		echo "error: ANDROID_NDK_HOME must be set to your Android NDK path" >&2; \
+		exit 1; \
+	fi; \
 	ndk_bin="$(ANDROID_TOOLCHAIN_DIR)/bin"; \
+	if [ ! -d "$$ndk_bin" ]; then \
+		echo "error: Android NDK toolchain bin directory not found: $$ndk_bin" >&2; \
+		exit 1; \
+	fi; \
 	linker="$$ndk_bin/$(ANDROID_TARGET)$(ANDROID_API)-clang"; \
 	linkerxx="$$ndk_bin/$(ANDROID_TARGET)$(ANDROID_API)-clang++"; \
 	target_env=$$(printf '%s' "$(ANDROID_TARGET)" | tr '[:lower:]-' '[:upper:]_'); \
@@ -98,4 +106,4 @@ build-android:
 		CARGO_TARGET_$${target_env}_LINKER="$$linker" \
 		RUSTFLAGS="$(ANDROID_RUSTFLAGS) $${RUSTFLAGS:-}" \
 		BINDGEN_EXTRA_CLANG_ARGS="--sysroot=$(ANDROID_TOOLCHAIN_DIR)/sysroot --target=$(ANDROID_TARGET) -D__ANDROID_API__=$(ANDROID_API)" \
-		$(CARGO) build --release --locked --target "$(ANDROID_TARGET)" --no-default-features --features "$(MOBILE_FEATURES)"; \
+		$(CARGO) build --release --locked -p fiber-ffi --target "$(ANDROID_TARGET)" --no-default-features --features "$(MOBILE_FEATURES)"; \

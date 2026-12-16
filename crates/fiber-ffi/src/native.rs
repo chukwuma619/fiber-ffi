@@ -6,18 +6,33 @@
 
 use std::{fmt, sync::Arc};
 
-use super::{
-    call_abandon_channel, call_accept_channel, call_build_router, call_cancel_invoice,
-    call_connect_peer, call_disconnect_peer, call_get_invoice, call_get_payment,
-    call_list_channels, call_list_payments, call_list_peers, call_new_invoice, call_node_info,
-    call_open_channel, call_open_channel_with_external_funding, call_parse_invoice,
-    call_send_payment, call_send_payment_with_router, call_settle_invoice, call_shutdown_channel,
-    call_submit_signed_funding_tx, call_update_channel, current_ckb_readiness, ensure_ckb_ready,
-    init_logging, query_ckb_balance, ConnectPeerCommand, EventCallback, FiberHandle,
-    StartupMessage,
+#[cfg(feature = "disable-ckb-rpc")]
+use crate::runtime::prepare::{
+    cancel_embedded_ckb_preparation, ckb_preparation_key, clear_ckb_in_use,
+    schedule_embedded_ckb_preparation, take_prepared_ckb_worker, PreparedCkbStartCommand,
+};
+use crate::runtime::{
+    config::parse_config_with_genesis,
+    event_to_json as runtime_event_to_json, init_logging,
+    node::{
+        call_abandon_channel, call_accept_channel, call_build_router, call_cancel_invoice,
+        call_connect_peer, call_disconnect_peer, call_get_invoice, call_get_payment,
+        call_list_channels, call_list_payments, call_list_peers, call_new_invoice, call_node_info,
+        call_open_channel, call_open_channel_with_external_funding, call_parse_invoice,
+        call_send_payment, call_send_payment_with_router, call_settle_invoice,
+        call_shutdown_channel, call_submit_signed_funding_tx, call_update_channel,
+        spawn_fiber_runtime, ConnectPeerCommand,
+    },
+    node_info_to_json as runtime_node_info_to_json,
+    wallet::{
+        ckb_address_network, current_ckb_readiness, discover_wallet_history, ensure_ckb_ready,
+        funding_lock_from_genesis, query_ckb_balance, select_wallet_history_start_block,
+        CkbSyncEstimator,
+    },
+    EventCallback, FiberHandle, StartupMessage,
 };
 
-pub use super::{CkbBalance, CkbReadiness, CkbWaitEstimate};
+pub use crate::runtime::{CkbBalance, CkbReadiness, CkbWaitEstimate};
 pub use fnn as fiber;
 
 /// Native Fiber and RPC types used by [`FiberNode`].
@@ -74,7 +89,7 @@ impl Error {
         &self.message
     }
 
-    pub(super) fn new(kind: ErrorKind, message: impl Into<String>) -> Self {
+    pub(crate) fn new(kind: ErrorKind, message: impl Into<String>) -> Self {
         Self {
             kind,
             message: message.into(),
@@ -166,7 +181,7 @@ pub const fn version() -> &'static str {
 /// Convert node information to the stable JSON representation used by the C
 /// ABI and JSON-RPC-facing demos.
 pub fn node_info_to_json(response: types::NodeInfoResponse) -> serde_json::Value {
-    super::node_info_to_json(response)
+    runtime_node_info_to_json(response)
 }
 
 /// Convert a node event to the stable JSON representation used by the C ABI.
@@ -174,14 +189,13 @@ pub fn node_info_to_json(response: types::NodeInfoResponse) -> serde_json::Value
 /// This is useful for native embedders that want structured event logs without
 /// depending on Fiber's internal event enum layout.
 pub fn event_to_json(event: &types::NetworkServiceEvent) -> serde_json::Value {
-    super::event_to_json(event)
+    runtime_event_to_json(event)
 }
 
 /// Derive the configured CKB funding address without starting Fiber.
 pub fn ckb_funding_address(config_path: &str, database_prefix: Option<String>) -> Result<String> {
-    let (parsed_config, genesis_block) =
-        super::parse_config_with_genesis(config_path, database_prefix)
-            .map_err(|error| Error::new(ErrorKind::InvalidArgument, error))?;
+    let (parsed_config, genesis_block) = parse_config_with_genesis(config_path, database_prefix)
+        .map_err(|error| Error::new(ErrorKind::InvalidArgument, error))?;
     let fiber_config = parsed_config.fiber.fiber.as_ref().ok_or_else(|| {
         Error::new(
             ErrorKind::InvalidArgument,
@@ -194,10 +208,10 @@ pub fn ckb_funding_address(config_path: &str, database_prefix: Option<String>) -
             "service fiber requires service ckb to be enabled",
         )
     })?;
-    let funding_lock = super::funding_lock_from_genesis(ckb_config, &genesis_block)
+    let funding_lock = funding_lock_from_genesis(ckb_config, &genesis_block)
         .map_err(|error| Error::new(ErrorKind::InvalidArgument, error))?;
     Ok(ckb_sdk::Address::new(
-        super::ckb_address_network(&fiber_config.chain),
+        ckb_address_network(&fiber_config.chain),
         ckb_sdk::AddressPayload::from(funding_lock),
         true,
     )
@@ -213,14 +227,14 @@ pub async fn discover_ckb_history_start_block(options: CkbHistoryDiscoveryOption
             "rpc_url must use http:// or https://",
         ));
     }
-    let discovery = super::discover_wallet_history(
+    let discovery = discover_wallet_history(
         &options.rpc_url,
         options.funding_lock,
         options.max_indexer_lag,
     )
     .await
     .map_err(|error| Error::new(ErrorKind::StartupFailed, error))?;
-    Ok(super::select_wallet_history_start_block(
+    Ok(select_wallet_history_start_block(
         &discovery,
         options.safety_blocks,
     ))
@@ -239,7 +253,7 @@ pub fn prepare_ckb(
     init_logging(&options.log_level);
 
     #[cfg(feature = "disable-ckb-rpc")]
-    super::schedule_embedded_ckb_preparation(
+    schedule_embedded_ckb_preparation(
         options.config_path.clone(),
         options.database_prefix.clone(),
         discovered_history_start_block,
@@ -268,7 +282,7 @@ pub fn prepare_ckb(
 /// Cancels any in-progress or prepared-but-unstarted CKB preparation.
 pub fn cancel_prepare_ckb() -> Result<()> {
     #[cfg(feature = "disable-ckb-rpc")]
-    super::cancel_embedded_ckb_preparation()?;
+    cancel_embedded_ckb_preparation()?;
 
     Ok(())
 }
@@ -292,7 +306,7 @@ impl FiberHandle {
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
 
         #[cfg(feature = "disable-ckb-rpc")]
-        let thread = match super::take_prepared_ckb_worker(super::ckb_preparation_key(
+        let thread = match take_prepared_ckb_worker(ckb_preparation_key(
             config_path.clone(),
             database_prefix.clone(),
         )?)? {
@@ -300,14 +314,14 @@ impl FiberHandle {
                 let worker_key = worker.key.clone();
                 if worker
                     .start_tx
-                    .send(super::PreparedCkbStartCommand {
+                    .send(PreparedCkbStartCommand {
                         callback,
                         startup_tx: startup_tx.clone(),
                         stop_rx,
                     })
                     .is_err()
                 {
-                    super::clear_ckb_in_use(&worker_key);
+                    clear_ckb_in_use(&worker_key);
                     return Err(Error::new(
                         ErrorKind::StartupFailed,
                         "prepared CKB runtime exited before Fiber could start",
@@ -316,7 +330,7 @@ impl FiberHandle {
                 match worker.thread.take() {
                     Some(thread) => thread,
                     None => {
-                        super::clear_ckb_in_use(&worker_key);
+                        clear_ckb_in_use(&worker_key);
                         return Err(Error::new(
                             ErrorKind::Panic,
                             "prepared CKB runtime thread is missing",
@@ -324,23 +338,14 @@ impl FiberHandle {
                     }
                 }
             }
-            None => super::spawn_fiber_runtime(
-                config_path,
-                database_prefix,
-                callback,
-                startup_tx,
-                stop_rx,
-            )?,
+            None => {
+                spawn_fiber_runtime(config_path, database_prefix, callback, startup_tx, stop_rx)?
+            }
         };
 
         #[cfg(not(feature = "disable-ckb-rpc"))]
-        let thread = super::spawn_fiber_runtime(
-            config_path,
-            database_prefix,
-            callback,
-            startup_tx,
-            stop_rx,
-        )?;
+        let thread =
+            spawn_fiber_runtime(config_path, database_prefix, callback, startup_tx, stop_rx)?;
 
         match startup_rx.recv() {
             Ok(StartupMessage::Started {
@@ -361,7 +366,7 @@ impl FiberHandle {
                 ckb_config: *ckb_config,
                 #[cfg(feature = "disable-ckb-rpc")]
                 ckb_monitor,
-                ckb_sync_estimator: std::sync::Mutex::new(super::CkbSyncEstimator::default()),
+                ckb_sync_estimator: std::sync::Mutex::new(CkbSyncEstimator::default()),
             }),
             Ok(StartupMessage::Failed(error)) => {
                 let _ = thread.join();
@@ -411,11 +416,11 @@ impl FiberHandle {
             .map_err(|error| Error::new(ErrorKind::RpcFailed, error))
     }
 
-    pub async fn ckb_readiness(&self) -> super::CkbReadiness {
+    pub async fn ckb_readiness(&self) -> CkbReadiness {
         current_ckb_readiness(self).await
     }
 
-    pub async fn ckb_balance(&self) -> Result<super::CkbBalance> {
+    pub async fn ckb_balance(&self) -> Result<CkbBalance> {
         let readiness = current_ckb_readiness(self).await;
         query_ckb_balance(&self.ckb_config, &self.fiber_config.chain, readiness)
             .await

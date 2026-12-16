@@ -1,6 +1,6 @@
 # Fiber FFI Embedded CKB Light Client Design
 
-> Status: In progress
+> Status: Implemented (experimental)
 >
 > Target repository: `fiber-ffi`
 >
@@ -107,7 +107,7 @@ ckb-light-client-portable = ["light-client-rocksdb", "fnn/portable", "dep:ckb-ro
 [dependencies]
 ckb-light-client-lib = { git = "https://github.com/nervosnetwork/ckb-light-client.git", rev = "7e4ebf23adcb6fd338f77940a76651ace119b191", default-features = false, optional = true }
 ckb-async-runtime = { version = "=1.1.1", optional = true }
-ckb-network = { version = "=1.2.3", optional = true }
+ckb-network = { version = "=1.2.4", optional = true }
 ckb-stop-handler = { version = "=1.1.1", optional = true }
 jsonrpc-core = { version = "18", optional = true }
 jsonrpc-http-server = { version = "18", optional = true }
@@ -140,7 +140,7 @@ ckb_light_client:
   # startup_min_peers: 4             # Default 4; must be within 1..=max_outbound_peers
   # max_outbound_peers: 8            # Default 8; must be within 1..=8
   # startup_script_lag_tolerance: 0  # Default 0
-  # operational_lag_tolerance: 0     # Default 0 (fiber-demo-cli explicitly sets 6)
+  # operational_lag_tolerance: 0     # Default 0
 
   # Optional. Prefer maintaining connections to self-hosted or low-latency regional CKB nodes; must include peer id.
   # Does not disable public peer discovery; at most 8 entries.
@@ -175,13 +175,13 @@ Configuration rules:
 ## 4. `fiber-ffi` Internal Modules
 
 ```text
-src/
+crates/fiber-ffi/src/
   ckb_light_client/
     mod.rs              # Entrypoint and LocalCkbNodeHandle
     config.rs           # Builds LocalLightClientConfig and validates optional settings
     runtime.rs          # Assembles the minimal Light Client runtime required by Fiber
     rpc_server.rs       # Localhost-only JSON-RPC HTTP server (async spawn_blocking handlers)
-    rpc_router.rs       # Local RPC implementations, type conversion, and controlled script tracking
+    rpc_router/         # Local RPC implementations, type conversion, and controlled script tracking
 ```
 
 Internally only `LocalCkbNodeHandle` is exposed to start, query, and stop the local Light Client. Fiber's primary RPC endpoint is always the local gateway; configuration optionally holds only `peer_funding_liveness_rpc_url`:
@@ -311,7 +311,7 @@ struct ParsedFfiConfig {
 }
 ```
 
-`LocalLightClientConfig` is derived primarily by `fiber-ffi` from `database_prefix`, `fiber.chain`, and fixed defaults, merged with optional YAML fields (`history_start_block`, startup parameters, `preferred_peers`, `peer_funding_liveness_rpc_url`, and custom-chain `bootnodes`). The standalone discovery API checks Node/Indexer tip, queries the first base CKB cell in ascending Funding Lock order (taking the earliest cell if funded, or Indexer tip if unfunded, minus a caller-supplied or default safety window). Preparation accepts this height, takes the minimum against any persisted height and legacy safety floor, and atomically persists wallet- and network-bound metadata. `startup_min_peers` defaults to `4` (must be within `1..=max_outbound_peers`); `startup_script_lag_tolerance` defaults to `0` (allowing already-persisted script indexes within the tolerance to start and continue catching up in the background); `operational_lag_tolerance` defaults to `0` (controlling the maximum allowed lag between the latest verified header and the operational indexed snapshot exposed to Fiber; `fiber-demo-cli`'s demo config uses `6`). When embedded Light Client is enabled, `ParsedFfiConfig.fiber.ckb.rpc_url` is updated only in memory without modifying the user's YAML file.
+`LocalLightClientConfig` is derived primarily by `fiber-ffi` from `database_prefix`, `fiber.chain`, and fixed defaults, merged with optional YAML fields (`history_start_block`, startup parameters, `preferred_peers`, `peer_funding_liveness_rpc_url`, and custom-chain `bootnodes`). The standalone discovery API checks Node/Indexer tip, queries the first base CKB cell in ascending Funding Lock order (taking the earliest cell if funded, or Indexer tip if unfunded, minus a caller-supplied or default safety window). Preparation accepts this height, takes the minimum against any persisted height and legacy safety floor, and atomically persists wallet- and network-bound metadata. `startup_min_peers` defaults to `4` (must be within `1..=max_outbound_peers`); `startup_script_lag_tolerance` defaults to `0` (allowing already-persisted script indexes within the tolerance to start and continue catching up in the background); `operational_lag_tolerance` defaults to `0` (controlling the maximum allowed lag between the latest verified header and the operational indexed snapshot exposed to Fiber). When embedded Light Client is enabled, `ParsedFfiConfig.fiber.ckb.rpc_url` is updated only in memory without modifying the user's YAML file.
 
 The local RPC no longer exposes a rapidly advancing Light Client header tip alongside a slightly slower script indexer tip. Instead, it defines the operational tip as the height covered completely by all registered required scripts, and serves that verified snapshot consistently across `get_tip_header`, `get_tip_block_number`, `get_indexer_tip`, cell queries, and pre-send liveness validation. Each transaction validation snapshots the operational tip at the start so newly arriving headers do not shift completion targets mid-flight. Consequently, readiness checks whether the operational snapshot is within tolerance of the real header tip instead of chasing a fleeting `lag = 0` instant.
 
@@ -523,10 +523,10 @@ Earlier versions of `ckb-light-client-lib` depended on `rusqlite 0.32` / `libsql
 The pinned `ckb-light-client-lib` commit in `Cargo.toml` (`7e4ebf23adcb6fd338f77940a76651ace119b191`) now uses `rusqlite 0.34`, matching Fiber's `rusqlite` / `libsqlite3-sys` versions. Both desktop and iOS/Android mobile builds can therefore enable SQLite across both Fiber and Light Client directly (the default `MOBILE_FEATURES` configuration in `Makefile` and tested in CI):
 
 ```sh
-cargo check --locked --no-default-features --features sqlite,disable-ckb-rpc,light-client-sqlite
+cargo check --locked -p fiber-ffi --no-default-features --features sqlite,disable-ckb-rpc,light-client-sqlite
 ```
 
-When you want Fiber to use SQLite while Light Client continues using portable RocksDB (used by `examples/c-demo` and `tools/fiber-demo-cli`), enable `sqlite,ckb-light-client-portable`. `build.rs` guards against enabling both RocksDB and SQLite Light Client backends together.
+When you want Fiber to use SQLite while Light Client continues using portable RocksDB (used by `examples/c-demo`), enable `sqlite,ckb-light-client-portable`. `build.rs` guards against enabling both RocksDB and SQLite Light Client backends together.
 
 ## 10. Logging and Metrics
 
