@@ -15,6 +15,7 @@ pub enum FiberFfiStatus {
     AlreadyStopped = 4,
     Panic = 5,
     NotReady = 6,
+    RpcFailed = 7,
 }
 
 pub type FiberEventCallback = unsafe extern "C" fn(*const c_char, *mut c_void);

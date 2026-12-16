@@ -583,7 +583,7 @@ async fn pay_create_invoice(node: &FiberNode) -> io::Result<bool> {
     let Some(description) = prompt_line("Description [optional]")? else {
         return Ok(false);
     };
-    println!("Currency: 1. Fibb/mainnet CKB  2. Fibt/testnet CKB  3. Fibd/UDT");
+    println!("Currency: 1. Fibb (mainnet)  2. Fibt (testnet, default)  3. Fibd (devnet)");
     let Some(currency) = prompt_line("Select currency")? else {
         return Ok(false);
     };
@@ -596,13 +596,8 @@ async fn pay_create_invoice(node: &FiberNode) -> io::Result<bool> {
             return Ok(true);
         }
     };
-    let udt_json = if currency == "Fibd" {
-        let Some(value) = prompt_line("UDT type script JSON")? else {
-            return Ok(false);
-        };
-        value
-    } else {
-        String::new()
+    let Some(udt_json) = prompt_line("UDT type script JSON [leave blank for CKB]")? else {
+        return Ok(false);
     };
     let Some(expiry) = prompt_optional_u64("Expiry in seconds [blank uses the Fiber default]")?
     else {

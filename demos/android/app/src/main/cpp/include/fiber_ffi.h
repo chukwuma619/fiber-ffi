@@ -307,6 +307,7 @@ typedef enum FiberFfiStatus {
   FIBER_FFI_STATUS_ALREADY_STOPPED = 4,
   FIBER_FFI_STATUS_PANIC = 5,
   FIBER_FFI_STATUS_NOT_READY = 6,
+  FIBER_FFI_STATUS_RPC_FAILED = 7,
 } FiberFfiStatus;
 
 /*
@@ -363,6 +364,11 @@ FiberFfiStatus fiber_prepare_ckb(const FiberStartOptions *options,
 FiberFfiStatus fiber_prepare_ckb_with_history_start_block(
     const FiberStartOptions *options, uint64_t history_start_block,
     fiber_ckb_prepare_callback callback, void *callback_user_data);
+
+/*
+ * Cancels any in-progress or prepared-but-unstarted CKB preparation.
+ */
+FiberFfiStatus fiber_cancel_prepare_ckb(void);
 
 FiberFfiStatus fiber_start(const FiberStartOptions *options,
                            FiberHandle **out_handle);

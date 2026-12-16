@@ -865,8 +865,19 @@ struct CkbPreparationKey {
 struct PreparedCkbWorker {
     id: u64,
     key: CkbPreparationKey,
+    cancel_token: CancellationToken,
     start_tx: oneshot::Sender<PreparedCkbStartCommand>,
     thread: Option<JoinHandle<()>>,
+}
+
+#[cfg(feature = "disable-ckb-rpc")]
+struct CkbInUseGuard(CkbPreparationKey);
+
+#[cfg(feature = "disable-ckb-rpc")]
+impl Drop for CkbInUseGuard {
+    fn drop(&mut self) {
+        clear_ckb_in_use(&self.0);
+    }
 }
 
 #[cfg(feature = "disable-ckb-rpc")]
@@ -1039,6 +1050,18 @@ pub unsafe extern "C" fn fiber_prepare_ckb_with_history_start_block(
         completion_callback,
         completion_callback_user_data,
     )
+}
+
+/// Cancels any in-progress or prepared-but-unstarted CKB preparation.
+///
+/// Returns `FIBER_FFI_STATUS_INVALID_ARGUMENT` if the prepared CKB runtime is
+/// currently in use by a running Fiber node (`fiber_stop` must be called instead).
+#[no_mangle]
+pub unsafe extern "C" fn fiber_cancel_prepare_ckb() -> FiberFfiStatus {
+    ffi_boundary(|| {
+        native::cancel_prepare_ckb().map_err(FfiError::from)?;
+        Ok(FiberFfiStatus::Ok)
+    })
 }
 
 unsafe fn fiber_prepare_ckb_inner(
@@ -1272,6 +1295,8 @@ fn schedule_embedded_ckb_preparation(
     }
 
     let id = NEXT_CKB_PREPARATION_ID.fetch_add(1, Ordering::Relaxed);
+    let cancel_token = CancellationToken::new();
+    let worker_cancel_token = cancel_token.clone();
     let (start_tx, start_rx) = oneshot::channel();
     let (begin_tx, begin_rx) = std_mpsc::sync_channel(0);
     let thread = thread::Builder::new()
@@ -1286,6 +1311,7 @@ fn schedule_embedded_ckb_preparation(
                 database_prefix,
                 discovered_history_start_block,
                 callback,
+                worker_cancel_token,
                 start_rx,
             );
         })
@@ -1294,6 +1320,7 @@ fn schedule_embedded_ckb_preparation(
     *state = CkbPreparationState::Preparing(PreparedCkbWorker {
         id,
         key,
+        cancel_token,
         start_tx,
         thread: Some(thread),
     });
@@ -1308,12 +1335,48 @@ fn schedule_embedded_ckb_preparation(
 }
 
 #[cfg(feature = "disable-ckb-rpc")]
+fn cancel_embedded_ckb_preparation() -> native::Result<()> {
+    let mut state = CKB_PREPARATION_STATE.lock().map_err(|_| {
+        native::Error::new(native::ErrorKind::Panic, "CKB preparation mutex poisoned")
+    })?;
+    let current = std::mem::replace(&mut *state, CkbPreparationState::Idle);
+    match current {
+        CkbPreparationState::Idle => Ok(()),
+        CkbPreparationState::Preparing(mut worker) => {
+            worker.cancel_token.cancel();
+            drop(state);
+            drop(worker.start_tx);
+            if let Some(thread) = worker.thread.take() {
+                let _ = thread.join();
+            }
+            Ok(())
+        }
+        CkbPreparationState::Ready(mut worker) => {
+            drop(state);
+            drop(worker.start_tx);
+            if let Some(thread) = worker.thread.take() {
+                let _ = thread.join();
+            }
+            Ok(())
+        }
+        CkbPreparationState::InUse(active_key) => {
+            *state = CkbPreparationState::InUse(active_key);
+            Err(native::Error::new(
+                native::ErrorKind::InvalidArgument,
+                "prepared CKB is already in use by Fiber; call stop instead",
+            ))
+        }
+    }
+}
+
+#[cfg(feature = "disable-ckb-rpc")]
 fn run_embedded_ckb_preparation(
     id: u64,
     config_path: String,
     database_prefix: Option<String>,
     discovered_history_start_block: Option<u64>,
     callback: CkbPrepareCallback,
+    cancel_token: CancellationToken,
     start_rx: oneshot::Receiver<PreparedCkbStartCommand>,
 ) {
     let completion_sent = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1340,6 +1403,7 @@ fn run_embedded_ckb_preparation(
                 database_prefix.clone(),
                 discovered_history_start_block,
                 &report_status,
+                cancel_token,
             )
             .await
             {
@@ -1375,6 +1439,7 @@ fn run_embedded_ckb_preparation(
 
                     match start_rx.await {
                         Ok(command) => {
+                            let _in_use_guard = CkbInUseGuard(resolved_key);
                             run_fiber_node(
                                 runtime_handle,
                                 config_path,
@@ -1387,7 +1452,6 @@ fn run_embedded_ckb_preparation(
                                 },
                             )
                             .await;
-                            clear_ckb_in_use(&resolved_key);
                         }
                         Err(_) => {
                             local_ckb.shutdown().await;
@@ -1680,6 +1744,7 @@ fn emit_ffi_ckb_prepare(callback: FfiCkbPrepareCallback, result: native::CkbPrep
                 native::ErrorKind::AlreadyStopped => FiberFfiStatus::AlreadyStopped,
                 native::ErrorKind::Panic => FiberFfiStatus::Panic,
                 native::ErrorKind::NotReady => FiberFfiStatus::NotReady,
+                native::ErrorKind::RpcFailed => FiberFfiStatus::RpcFailed,
             },
             json!({
                 "ready": false,
@@ -2267,7 +2332,7 @@ pub unsafe extern "C" fn fiber_new_invoice(
         let options = checked_options(options)?;
         prepare_out_string(out_invoice_address)?;
 
-        let params = new_invoice_params_from_options(options)?;
+        let params = new_invoice_params_from_options(options, &handle.fiber_config.chain)?;
         let response = handle
             .runtime_handle
             .block_on(handle.new_invoice(params))
@@ -2724,6 +2789,7 @@ async fn prepare_local_ckb(
     database_prefix: Option<String>,
     discovered_history_start_block: Option<u64>,
     status_reporter: ckb_light_client::CkbPrepareStatusReporter<'_>,
+    cancel_token: CancellationToken,
 ) -> std::result::Result<ckb_light_client::LocalCkbNodeHandle, String> {
     status_reporter(ckb_light_client::CkbPrepareStatus::Initializing);
     let (mut parsed_config, genesis_block) =
@@ -2752,6 +2818,7 @@ async fn prepare_local_ckb(
         ckb_config,
         &genesis_block,
         Some(status_reporter),
+        cancel_token,
     )
     .await
 }
@@ -2763,6 +2830,7 @@ async fn start_embedded_ckb(
     ckb_config: &CkbConfig,
     genesis_block: &ckb_types::core::BlockView,
     status_reporter: Option<ckb_light_client::CkbPrepareStatusReporter<'_>>,
+    cancel_token: CancellationToken,
 ) -> std::result::Result<ckb_light_client::LocalCkbNodeHandle, String> {
     let (required_scripts, pinned_cell_deps) = required_light_client_dependencies(
         fiber_config,
@@ -2776,6 +2844,7 @@ async fn start_embedded_ckb(
         required_scripts,
         pinned_cell_deps,
         status_reporter,
+        cancel_token,
     )
     .await
 }
@@ -2813,35 +2882,77 @@ async fn start_node(
         .ok_or_else(|| "service fiber requires service ckb to be enabled".to_string())?;
 
     #[cfg(feature = "disable-ckb-rpc")]
-    let (ckb_config, local_ckb) = if let Some(local_ckb) = prepared_ckb.local_ckb {
-        let mut ckb_config = ckb_config;
-        ckb_config.rpc_url = local_ckb.rpc_url().to_string();
-        info!(
-            rpc_url = %ckb_config.rpc_url,
-            "reusing prepared embedded CKB Light Client gateway"
-        );
-        (ckb_config, Some(local_ckb))
-    } else {
-        let mut ckb_config = ckb_config;
-        let local_ckb = start_embedded_ckb(
-            light_client_config,
-            &fiber_config,
-            &ckb_config,
-            &genesis_block,
-            None,
+    {
+        let (ckb_config, local_ckb) = if let Some(local_ckb) = prepared_ckb.local_ckb {
+            let mut ckb_config = ckb_config;
+            ckb_config.rpc_url = local_ckb.rpc_url().to_string();
+            info!(
+                rpc_url = %ckb_config.rpc_url,
+                "reusing prepared embedded CKB Light Client gateway"
+            );
+            (ckb_config, Some(local_ckb))
+        } else {
+            let mut ckb_config = ckb_config;
+            let local_ckb = start_embedded_ckb(
+                light_client_config,
+                &fiber_config,
+                &ckb_config,
+                &genesis_block,
+                None,
+                CancellationToken::new(),
+            )
+            .await?;
+            ckb_config.rpc_url = local_ckb.rpc_url().to_string();
+            info!(
+                rpc_url = %ckb_config.rpc_url,
+                "redirected Fiber CKB RPC to the embedded Light Client gateway"
+            );
+            (ckb_config, Some(local_ckb))
+        };
+
+        match start_node_with_ckb(
+            ckb_config,
+            fiber_config,
+            rpc_config,
+            genesis_block,
+            callback,
         )
-        .await?;
-        ckb_config.rpc_url = local_ckb.rpc_url().to_string();
-        info!(
-            rpc_url = %ckb_config.rpc_url,
-            "redirected Fiber CKB RPC to the embedded Light Client gateway"
-        );
-        (ckb_config, Some(local_ckb))
-    };
+        .await
+        {
+            Ok(mut node) => {
+                node.local_ckb = local_ckb;
+                Ok(node)
+            }
+            Err(err) => {
+                if let Some(local_ckb) = local_ckb {
+                    local_ckb.shutdown().await;
+                }
+                Err(err)
+            }
+        }
+    }
 
     #[cfg(not(feature = "disable-ckb-rpc"))]
-    let _ = prepared_ckb;
+    {
+        let _ = prepared_ckb;
+        start_node_with_ckb(
+            ckb_config,
+            fiber_config,
+            rpc_config,
+            genesis_block,
+            callback,
+        )
+        .await
+    }
+}
 
+async fn start_node_with_ckb(
+    ckb_config: CkbConfig,
+    fiber_config: FiberConfig,
+    rpc_config: Option<RpcConfig>,
+    genesis_block: ckb_types::core::BlockView,
+    callback: Option<EventCallback>,
+) -> std::result::Result<RunningNode, String> {
     let store = fnn::store::open_store_with_migration(
         fiber_config.store_path(),
         fiber_config.store_sync_writes(),
@@ -3035,7 +3146,7 @@ async fn start_node(
         ckb_config: ckb_config_for_handle,
         rpc_stop_tx,
         #[cfg(feature = "disable-ckb-rpc")]
-        local_ckb,
+        local_ckb: None,
     })
 }
 
@@ -3423,7 +3534,7 @@ fn invoice_rpc(handle: &FiberHandle) -> fnn::rpc::invoice::InvoiceRpcServerImpl<
 }
 
 fn rpc_native_error(err: impl std::fmt::Display) -> native::Error {
-    native::Error::new(native::ErrorKind::InvalidArgument, err.to_string())
+    native::Error::new(native::ErrorKind::RpcFailed, err.to_string())
 }
 
 fn node_info_to_json(response: fnn::fiber::network::NodeInfoResponse) -> serde_json::Value {
@@ -3851,6 +3962,7 @@ impl From<native::Error> for FfiError {
             native::ErrorKind::AlreadyStopped => FiberFfiStatus::AlreadyStopped,
             native::ErrorKind::Panic => FiberFfiStatus::Panic,
             native::ErrorKind::NotReady => FiberFfiStatus::NotReady,
+            native::ErrorKind::RpcFailed => FiberFfiStatus::RpcFailed,
         };
         ffi_error(status, error.message())
     }
@@ -4357,5 +4469,32 @@ mod embedded_prepare_tests {
         assert!(error.contains("different address"));
 
         std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn cancel_prepare_ckb_succeeds_when_idle() {
+        native::cancel_prepare_ckb().unwrap();
+    }
+
+    #[test]
+    fn ckb_in_use_guard_clears_in_use_state_on_panic_unwind() {
+        let key = CkbPreparationKey {
+            config_path: "test-guard.yml".to_string(),
+            database_prefix: None,
+            config_contents_hash: "0x0".to_string(),
+            funding_pubkey_hash: "0x1".to_string(),
+            history_start_block: 0,
+        };
+        {
+            let mut state = CKB_PREPARATION_STATE.lock().unwrap();
+            *state = CkbPreparationState::InUse(key.clone());
+        }
+        let result = std::panic::catch_unwind(|| {
+            let _guard = CkbInUseGuard(key.clone());
+            panic!("simulated runtime panic");
+        });
+        assert!(result.is_err());
+        let state = CKB_PREPARATION_STATE.lock().unwrap();
+        assert!(matches!(&*state, CkbPreparationState::Idle));
     }
 }

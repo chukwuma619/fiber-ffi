@@ -482,6 +482,7 @@ pub(super) fn list_payments_params_from_options(
 
 pub(super) fn new_invoice_params_from_options(
     options: &FiberNewInvoiceOptions,
+    default_chain: &str,
 ) -> FfiCallResult<fnn::rpc::invoice::NewInvoiceParams> {
     validate_options_struct::<FiberNewInvoiceOptions>(
         options.struct_size,
@@ -492,7 +493,11 @@ pub(super) fn new_invoice_params_from_options(
     value.insert("amount".to_string(), u128_hex_field(options.amount));
     insert_optional_string(&mut value, "description", options.description)?;
     let currency = match options.currency {
-        FIBER_INVOICE_CURRENCY_DEFAULT => "Fibd",
+        FIBER_INVOICE_CURRENCY_DEFAULT => match default_chain {
+            "mainnet" => "Fibb",
+            "testnet" => "Fibt",
+            _ => "Fibd",
+        },
         FIBER_INVOICE_CURRENCY_FIBB => "Fibb",
         FIBER_INVOICE_CURRENCY_FIBT => "Fibt",
         FIBER_INVOICE_CURRENCY_FIBD => "Fibd",
@@ -699,12 +704,10 @@ pub(super) fn validate_options_struct<T>(
             format!("{name}.struct_size must be set to sizeof({name})"),
         ));
     }
-    if (struct_size as usize) < expected_size {
+    if (struct_size as usize) != expected_size {
         return Err(ffi_error(
             FiberFfiStatus::InvalidArgument,
-            format!(
-                "{name}.struct_size is too small: got {struct_size}, expected at least {expected_size}"
-            ),
+            format!("{name}.struct_size mismatch: got {struct_size}, expected {expected_size}"),
         ));
     }
     if flags != 0 {
@@ -824,5 +827,93 @@ pub(super) fn parse_addr_type(value: Option<&str>) -> FfiCallResult<Option<Trans
             FiberFfiStatus::InvalidArgument,
             "addr_type must be tcp, ws, or wss",
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ptr;
+
+    use super::*;
+
+    fn default_invoice_options() -> FiberNewInvoiceOptions {
+        FiberNewInvoiceOptions {
+            struct_size: std::mem::size_of::<FiberNewInvoiceOptions>() as u32,
+            flags: 0,
+            amount: FiberU128 {
+                low: 1_000,
+                high: 0,
+            },
+            description: ptr::null(),
+            currency: FIBER_INVOICE_CURRENCY_DEFAULT,
+            payment_preimage: ptr::null(),
+            payment_hash: ptr::null(),
+            expiry: 0,
+            has_expiry: 0,
+            fallback_address: ptr::null(),
+            final_expiry_delta: 0,
+            has_final_expiry_delta: 0,
+            udt_type_script_json: ptr::null(),
+            hash_algorithm: FIBER_HASH_ALGORITHM_DEFAULT,
+            has_allow_mpp: 0,
+            allow_mpp: 0,
+            has_allow_trampoline_routing: 0,
+            allow_trampoline_routing: 0,
+        }
+    }
+
+    #[test]
+    fn new_invoice_default_currency_tracks_configured_chain() {
+        let options = default_invoice_options();
+
+        let mainnet = new_invoice_params_from_options(&options, "mainnet")
+            .unwrap_or_else(|err| panic!("{}", err.message));
+        assert_eq!(
+            serde_json::to_value(mainnet).unwrap()["currency"],
+            serde_json::json!("Fibb")
+        );
+
+        let testnet = new_invoice_params_from_options(&options, "testnet")
+            .unwrap_or_else(|err| panic!("{}", err.message));
+        assert_eq!(
+            serde_json::to_value(testnet).unwrap()["currency"],
+            serde_json::json!("Fibt")
+        );
+
+        let dev = new_invoice_params_from_options(&options, "dev")
+            .unwrap_or_else(|err| panic!("{}", err.message));
+        assert_eq!(
+            serde_json::to_value(dev).unwrap()["currency"],
+            serde_json::json!("Fibd")
+        );
+    }
+
+    #[test]
+    fn validate_options_struct_requires_exact_size_and_zero_flags() {
+        let expected = std::mem::size_of::<FiberNewInvoiceOptions>() as u32;
+        assert!(validate_options_struct::<FiberNewInvoiceOptions>(
+            expected,
+            0,
+            "FiberNewInvoiceOptions"
+        )
+        .is_ok());
+
+        for bad_size in [0, expected - 1, expected + 1] {
+            let err = validate_options_struct::<FiberNewInvoiceOptions>(
+                bad_size,
+                0,
+                "FiberNewInvoiceOptions",
+            )
+            .unwrap_err();
+            assert_eq!(err.status, FiberFfiStatus::InvalidArgument);
+        }
+
+        let err = validate_options_struct::<FiberNewInvoiceOptions>(
+            expected,
+            1,
+            "FiberNewInvoiceOptions",
+        )
+        .unwrap_err();
+        assert_eq!(err.status, FiberFfiStatus::InvalidArgument);
     }
 }

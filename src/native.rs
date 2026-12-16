@@ -55,6 +55,7 @@ pub enum ErrorKind {
     AlreadyStopped,
     Panic,
     NotReady,
+    RpcFailed,
 }
 
 /// Error returned by the safe Rust API.
@@ -264,6 +265,14 @@ pub fn prepare_ckb(
     Ok(())
 }
 
+/// Cancels any in-progress or prepared-but-unstarted CKB preparation.
+pub fn cancel_prepare_ckb() -> Result<()> {
+    #[cfg(feature = "disable-ckb-rpc")]
+    super::cancel_embedded_ckb_preparation()?;
+
+    Ok(())
+}
+
 /// A running Fiber node.
 ///
 /// The node owns a dedicated Tokio runtime thread. RPC methods are async and
@@ -399,7 +408,7 @@ impl FiberHandle {
     pub async fn node_info(&self) -> Result<types::NodeInfoResponse> {
         call_node_info(self.network_actor.clone())
             .await
-            .map_err(|error| Error::new(ErrorKind::InvalidArgument, error))
+            .map_err(|error| Error::new(ErrorKind::RpcFailed, error))
     }
 
     pub async fn ckb_readiness(&self) -> super::CkbReadiness {
@@ -410,13 +419,13 @@ impl FiberHandle {
         let readiness = current_ckb_readiness(self).await;
         query_ckb_balance(&self.ckb_config, &self.fiber_config.chain, readiness)
             .await
-            .map_err(|error| Error::new(ErrorKind::InvalidArgument, error))
+            .map_err(|error| Error::new(ErrorKind::RpcFailed, error))
     }
 
     pub async fn list_peers(&self) -> Result<Vec<types::PeerInfo>> {
         call_list_peers(self.network_actor.clone())
             .await
-            .map_err(|error| Error::new(ErrorKind::InvalidArgument, error))
+            .map_err(|error| Error::new(ErrorKind::RpcFailed, error))
     }
 
     pub async fn connect_peer(&self, options: ConnectPeerOptions) -> Result<()> {
@@ -434,13 +443,13 @@ impl FiberHandle {
         };
         call_connect_peer(self.network_actor.clone(), command)
             .await
-            .map_err(|error| Error::new(ErrorKind::InvalidArgument, error))
+            .map_err(|error| Error::new(ErrorKind::RpcFailed, error))
     }
 
     pub async fn disconnect_peer(&self, pubkey: types::Pubkey) -> Result<()> {
         call_disconnect_peer(self.network_actor.clone(), pubkey)
             .await
-            .map_err(|error| Error::new(ErrorKind::InvalidArgument, error))
+            .map_err(|error| Error::new(ErrorKind::RpcFailed, error))
     }
 
     pub async fn open_channel(

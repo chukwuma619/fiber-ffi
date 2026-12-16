@@ -6,6 +6,7 @@ import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
@@ -405,12 +406,17 @@ public final class FiberRuntime {
         BigInteger total = BigInteger.ZERO;
         String cursor = null;
         do {
+            JSONObject filter = new JSONObject()
+                    .put("script_len_range", new JSONArray().put("0x0").put("0x1"))
+                    .put("output_data_len_range", new JSONArray().put("0x0").put("0x1"));
             JSONObject searchKey = new JSONObject()
                     .put("script", new JSONObject()
                             .put("code_hash", SECP256K1_LOCK_CODE_HASH)
                             .put("hash_type", "type")
                             .put("args", pubkeyHash))
-                    .put("script_type", "lock");
+                    .put("script_type", "lock")
+                    .put("script_search_mode", "exact")
+                    .put("filter", filter);
             JSONArray params = new JSONArray()
                     .put(searchKey)
                     .put("asc")
@@ -435,9 +441,11 @@ public final class FiberRuntime {
                     total = total.add(hexQuantityToBigInteger(output.getString("capacity")));
                 }
             }
-            cursor = result.optString("last_cursor", null);
-            if (objects == null || objects.length() == 0) {
+            String nextCursor = result.optString("last_cursor", null);
+            if (objects == null || objects.length() < 100 || nextCursor == null || nextCursor.isEmpty()) {
                 cursor = null;
+            } else {
+                cursor = nextCursor;
             }
         } while (cursor != null);
         return total;
@@ -461,12 +469,12 @@ public final class FiberRuntime {
                 throw new IOException("empty CKB RPC response");
             }
             byte[] buffer = new byte[8192];
-            StringBuilder response = new StringBuilder();
+            ByteArrayOutputStream responseBytes = new ByteArrayOutputStream();
             int read;
             while ((read = input.read(buffer)) != -1) {
-                response.append(new String(buffer, 0, read, StandardCharsets.UTF_8));
+                responseBytes.write(buffer, 0, read);
             }
-            return new JSONObject(response.toString());
+            return new JSONObject(new String(responseBytes.toByteArray(), StandardCharsets.UTF_8));
         } finally {
             connection.disconnect();
         }

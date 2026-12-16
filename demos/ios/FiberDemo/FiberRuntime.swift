@@ -34,7 +34,9 @@ final class FiberRuntime {
     private var runningFlag = false
     private var eventHandler: ((String) -> Void)?
 
-    private init() {}
+    private init() {
+        setenv("FIBER_SECRET_KEY_PASSWORD", "fiber-demo-secret-key-password", 0)
+    }
 
     var isRunning: Bool {
         lock.withLock {
@@ -63,7 +65,6 @@ final class FiberRuntime {
         do {
             let configURL = try ensureConfigFile()
             let dataURL = try ensureDataDirectory()
-            setenv("FIBER_SECRET_KEY_PASSWORD", "fiber-demo-secret-key-password", 0)
 
             var newHandle: OpaquePointer?
             let status = configURL.path.withCString { configPath in
@@ -216,7 +217,7 @@ final class FiberRuntime {
                     options.flags = 0
                     options.amount = invoiceAmount.ffi
                     options.description = descriptionPtr
-                    options.currency = FiberInvoiceCurrency(3)
+                    options.currency = FIBER_INVOICE_CURRENCY_DEFAULT
 
                     var invoiceAddress: UnsafeMutablePointer<CChar>?
                     let status = fiber_new_invoice(handle, &options, &invoiceAddress)

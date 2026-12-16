@@ -28,6 +28,7 @@ use ckb_stop_handler::{broadcast_exit_signals, has_received_stop_signal};
 use ckb_types::packed;
 use jsonrpc_http_server::Server;
 use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, info};
 
 use super::{
@@ -109,6 +110,7 @@ pub(crate) struct LocalCkbNodeHandle {
     runtime_handle: CkbRuntimeHandle,
     runtime_stop_rx: mpsc::Receiver<()>,
     _network_controller: NetworkController,
+    is_shut_down: bool,
 }
 
 #[derive(Clone)]
@@ -137,6 +139,7 @@ impl LocalCkbNodeHandle {
         required_scripts: Vec<RequiredScript>,
         pinned_cell_deps: HashSet<packed::OutPoint>,
         status_reporter: Option<CkbPrepareStatusReporter<'_>>,
+        cancel_token: CancellationToken,
     ) -> Result<Self, String> {
         if has_received_stop_signal() {
             return Err(
@@ -151,7 +154,15 @@ impl LocalCkbNodeHandle {
             return Err("only one embedded CKB Light Client can run in this process".to_string());
         }
 
-        match Self::start_inner(config, required_scripts, pinned_cell_deps, status_reporter).await {
+        match Self::start_inner(
+            config,
+            required_scripts,
+            pinned_cell_deps,
+            status_reporter,
+            cancel_token,
+        )
+        .await
+        {
             Ok(handle) => Ok(handle),
             Err(err) => {
                 LOCAL_LIGHT_CLIENT_ACTIVE.store(false, Ordering::SeqCst);
@@ -165,6 +176,7 @@ impl LocalCkbNodeHandle {
         required_scripts: Vec<RequiredScript>,
         pinned_cell_deps: HashSet<packed::OutPoint>,
         status_reporter: Option<CkbPrepareStatusReporter<'_>>,
+        cancel_token: CancellationToken,
     ) -> Result<Self, String> {
         fs::create_dir_all(&config.store_path).map_err(|err| {
             format!(
@@ -241,6 +253,7 @@ impl LocalCkbNodeHandle {
         let rpc_server = rpc_server::start(
             LocalLightClientConfig::local_rpc_listen_address(),
             router.clone(),
+            tokio::runtime::Handle::current(),
         )?;
 
         let (runtime_guard_tx, mut runtime_stop_rx) = mpsc::channel(1);
@@ -272,6 +285,7 @@ impl LocalCkbNodeHandle {
             startup_min_peers,
             startup_script_lag_tolerance,
             status_reporter,
+            cancel_token,
         )
         .await
         {
@@ -292,6 +306,7 @@ impl LocalCkbNodeHandle {
             runtime_handle,
             runtime_stop_rx,
             _network_controller: network_controller,
+            is_shut_down: false,
         })
     }
 
@@ -304,6 +319,7 @@ impl LocalCkbNodeHandle {
     }
 
     pub(crate) async fn shutdown(mut self) {
+        self.is_shut_down = true;
         if let Some(server) = self.rpc_server.take() {
             close_rpc_server(server);
         }
@@ -324,12 +340,14 @@ async fn wait_until_ready(
     startup_min_peers: usize,
     startup_script_lag_tolerance: u64,
     status_reporter: Option<CkbPrepareStatusReporter<'_>>,
+    cancel_token: CancellationToken,
 ) -> Result<(), String> {
     let target_tip = wait_chain_ready(
         router,
         network_controller,
         startup_min_peers,
         status_reporter,
+        &cancel_token,
     )
     .await?;
     wait_required_scripts(
@@ -337,9 +355,9 @@ async fn wait_until_ready(
         target_tip,
         startup_script_lag_tolerance,
         status_reporter,
+        &cancel_token,
     )
-    .await;
-    Ok(())
+    .await
 }
 
 async fn wait_chain_ready(
@@ -347,11 +365,16 @@ async fn wait_chain_ready(
     network_controller: &NetworkController,
     required_peers: usize,
     status_reporter: Option<CkbPrepareStatusReporter<'_>>,
+    cancel_token: &CancellationToken,
 ) -> Result<u64, String> {
     let deadline = tokio::time::Instant::now() + HEADER_READY_TIMEOUT;
     let mut last_progress_log = tokio::time::Instant::now() - Duration::from_secs(5);
 
     loop {
+        if cancel_token.is_cancelled() {
+            return Err("CKB preparation was cancelled".to_string());
+        }
+
         let connected_peers = network_controller.connected_peers().len();
         let tip = router.tip_header();
         let tip_number = tip.inner.number.value();
@@ -400,7 +423,12 @@ async fn wait_chain_ready(
             );
             last_progress_log = tokio::time::Instant::now();
         }
-        tokio::time::sleep(READINESS_POLL_INTERVAL).await;
+        tokio::select! {
+            _ = cancel_token.cancelled() => {
+                return Err("CKB preparation was cancelled".to_string());
+            }
+            _ = tokio::time::sleep(READINESS_POLL_INTERVAL) => {}
+        }
     }
 }
 
@@ -409,10 +437,15 @@ async fn wait_required_scripts(
     target_tip: u64,
     startup_script_lag_tolerance: u64,
     status_reporter: Option<CkbPrepareStatusReporter<'_>>,
-) {
+    cancel_token: &CancellationToken,
+) -> Result<(), String> {
     let mut last_progress_log = tokio::time::Instant::now() - Duration::from_secs(5);
 
     loop {
+        if cancel_token.is_cancelled() {
+            return Err("CKB preparation was cancelled".to_string());
+        }
+
         let scripts = router.script_statuses();
         let slowest_script = scripts
             .iter()
@@ -431,7 +464,7 @@ async fn wait_required_scripts(
                 script_count = scripts.len(),
                 "embedded CKB Light Client is ready"
             );
-            return;
+            return Ok(());
         }
 
         if last_progress_log.elapsed() >= Duration::from_secs(5) {
@@ -450,7 +483,12 @@ async fn wait_required_scripts(
             );
             last_progress_log = tokio::time::Instant::now();
         }
-        tokio::time::sleep(READINESS_POLL_INTERVAL).await;
+        tokio::select! {
+            _ = cancel_token.cancelled() => {
+                return Err("CKB preparation was cancelled".to_string());
+            }
+            _ = tokio::time::sleep(READINESS_POLL_INTERVAL) => {}
+        }
     }
 }
 
@@ -468,11 +506,26 @@ fn header_is_current(timestamp_millis: u64) -> bool {
 
 impl Drop for LocalCkbNodeHandle {
     fn drop(&mut self) {
+        if self.is_shut_down {
+            return;
+        }
         if let Some(server) = self.rpc_server.take() {
             close_rpc_server(server);
         }
         broadcast_exit_signals();
         self.runtime_handle.drop_guard();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            match self.runtime_stop_rx.try_recv() {
+                Ok(_) | Err(mpsc::error::TryRecvError::Disconnected) => break,
+                Err(mpsc::error::TryRecvError::Empty) => {
+                    if std::time::Instant::now() >= deadline {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+        }
         LOCAL_LIGHT_CLIENT_ACTIVE.store(false, Ordering::SeqCst);
     }
 }

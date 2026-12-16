@@ -44,6 +44,7 @@ const TRANSACTION_FAILED_TO_RESOLVE: i64 = -301;
 const TRANSACTION_FAILED_TO_VERIFY: i64 = -302;
 const POOL_REJECTED_TRANSACTION_BY_MIN_FEE_RATE: i64 = -1104;
 const MAX_QUERY_LIMIT: u32 = 1_000;
+const UNKNOWN_TX_INDEX: u32 = u32::MAX;
 // Bump the marker when changing subscription semantics. V2 deliberately drops
 // scripts discovered by the old, unrestricted get_transaction path once, then
 // preserves scripts added by the controlled tracked-transaction expansion.
@@ -362,18 +363,24 @@ impl RpcRouter {
             .lock()
             .map_err(|_| "indexed script coverage lock is poisoned".to_string())?;
         starts.clear();
-        for (script, script_type) in registered_scripts {
-            if let Some(first_indexed_block) = self.read_script_coverage(&script, script_type)? {
-                starts.insert((script.into(), script_type), first_indexed_block);
+        if marker_matches {
+            for (script, script_type) in registered_scripts {
+                if let Some(first_indexed_block) =
+                    self.read_script_coverage(&script, script_type)?
+                {
+                    starts.insert((script.into(), script_type), first_indexed_block);
+                }
             }
         }
         for (script, script_type, first_indexed_block) in requested {
-            self.write_script_coverage(&script, script_type, first_indexed_block)?;
-            let key = (script.into(), script_type);
-            starts
-                .entry(key)
-                .and_modify(|known_start| *known_start = (*known_start).min(first_indexed_block))
-                .or_insert(first_indexed_block);
+            let key = (script.clone().into(), script_type);
+            let existing = starts.get(&key).copied();
+            let effective_start =
+                resolved_script_coverage(existing, first_indexed_block, marker_matches);
+            if !marker_matches || existing != Some(effective_start) {
+                self.write_script_coverage(&script, script_type, effective_start)?;
+            }
+            starts.insert(key, effective_start);
         }
         Ok(())
     }
@@ -427,7 +434,7 @@ impl RpcRouter {
         let after = params.optional::<JsonBytes>(3)?;
         validate_limit(limit)?;
 
-        let search_mode = search_mode(&search_value);
+        let search_mode = search_mode(&search_value)?;
         let search_key = decode::<SearchKey>(search_value.clone(), "search_key")?;
         match search_mode {
             SearchMode::Exact => {
@@ -483,7 +490,7 @@ impl RpcRouter {
         let after = params.optional::<JsonBytes>(3)?;
         validate_limit(limit)?;
 
-        let mode = search_mode(&search_value);
+        let mode = search_mode(&search_value)?;
         let search_key = decode::<SearchKey>(search_value.clone(), "search_key")?;
         let exact_match = (mode == SearchMode::Exact).then(|| {
             (
@@ -1797,15 +1804,36 @@ enum SearchMode {
     Partial,
 }
 
-fn search_mode(search_key: &Value) -> SearchMode {
-    match search_key
-        .get("script_search_mode")
-        .and_then(Value::as_str)
-        .unwrap_or("prefix")
-    {
-        "exact" => SearchMode::Exact,
-        "partial" => SearchMode::Partial,
-        _ => SearchMode::Prefix,
+fn resolved_script_coverage(
+    existing_coverage: Option<u64>,
+    requested_start: u64,
+    preserve_progress: bool,
+) -> u64 {
+    if preserve_progress {
+        existing_coverage
+            .map(|known| known.min(requested_start))
+            .unwrap_or(requested_start)
+    } else {
+        requested_start
+    }
+}
+
+fn canonical_tx_index(tx_index: u32) -> Option<Uint32> {
+    (tx_index != UNKNOWN_TX_INDEX).then_some(Uint32::from(tx_index))
+}
+
+fn search_mode(search_key: &Value) -> Result<SearchMode> {
+    match search_key.get("script_search_mode") {
+        None | Some(Value::Null) => Ok(SearchMode::Prefix),
+        Some(Value::String(mode)) => match mode.as_str() {
+            "prefix" => Ok(SearchMode::Prefix),
+            "exact" => Ok(SearchMode::Exact),
+            "partial" => Ok(SearchMode::Partial),
+            other => Err(invalid_params(format!(
+                "unsupported script_search_mode {other:?}"
+            ))),
+        },
+        Some(_) => Err(invalid_params("script_search_mode must be a string")),
     }
 }
 
@@ -2067,7 +2095,7 @@ fn transaction_to_full_node_value(
                     internal_error(format!("invalid transaction hash from Light Client: {err}"))
                 })?,
             )
-            .map(|(number, index, _)| (Some(BlockNumber::from(number)), Some(Uint32::from(index))))
+            .map(|(number, index, _)| (Some(BlockNumber::from(number)), canonical_tx_index(index)))
             .unwrap_or((None, None))
     } else {
         (None, None)
@@ -2218,13 +2246,13 @@ mod tests {
     use jsonrpc_http_server::ServerBuilder;
 
     use super::{
-        collect_exact_page, find_recent_block_hash, indexed_tip_number,
+        canonical_tx_index, collect_exact_page, find_recent_block_hash, indexed_tip_number,
         interpret_external_liveness_status, map_send_transaction_error,
         output_matches_registered_scripts, reconcile_required_scripts, required_script_target_tip,
-        resolve_epoch_view_for_fiber, route_method, IndexedScriptType, PeerFundingLivenessRpc,
-        PendingInputReservations, PositionalParams, Route,
-        POOL_REJECTED_TRANSACTION_BY_MIN_FEE_RATE, TRANSACTION_FAILED_TO_RESOLVE,
-        TRANSACTION_FAILED_TO_VERIFY,
+        resolve_epoch_view_for_fiber, resolved_script_coverage, route_method, search_mode,
+        IndexedScriptType, PeerFundingLivenessRpc, PendingInputReservations, PositionalParams,
+        Route, SearchMode, POOL_REJECTED_TRANSACTION_BY_MIN_FEE_RATE,
+        TRANSACTION_FAILED_TO_RESOLVE, TRANSACTION_FAILED_TO_VERIFY, UNKNOWN_TX_INDEX,
     };
 
     fn script(tag: u8) -> Script {
@@ -2602,6 +2630,63 @@ mod tests {
         assert_eq!(
             verify.code,
             ErrorCode::ServerError(TRANSACTION_FAILED_TO_VERIFY)
+        );
+    }
+
+    #[test]
+    fn placeholder_tx_index_is_omitted_from_transaction_status() {
+        assert_eq!(canonical_tx_index(UNKNOWN_TX_INDEX), None);
+        assert_eq!(
+            canonical_tx_index(0),
+            Some(ckb_jsonrpc_types::Uint32::from(0))
+        );
+        assert_eq!(
+            canonical_tx_index(7),
+            Some(ckb_jsonrpc_types::Uint32::from(7))
+        );
+    }
+
+    #[test]
+    fn preserved_script_coverage_keeps_earlier_lower_bound() {
+        assert_eq!(resolved_script_coverage(Some(100), 500, true), 100);
+        assert_eq!(resolved_script_coverage(Some(600), 500, true), 500);
+        assert_eq!(resolved_script_coverage(None, 500, true), 500);
+        assert_eq!(resolved_script_coverage(Some(100), 500, false), 500);
+    }
+
+    #[test]
+    fn search_mode_rejects_unknown_or_non_string_values() {
+        assert_eq!(
+            search_mode(&serde_json::json!({})).unwrap(),
+            SearchMode::Prefix
+        );
+        assert_eq!(
+            search_mode(&serde_json::json!({"script_search_mode": null})).unwrap(),
+            SearchMode::Prefix
+        );
+        assert_eq!(
+            search_mode(&serde_json::json!({"script_search_mode": "prefix"})).unwrap(),
+            SearchMode::Prefix
+        );
+        assert_eq!(
+            search_mode(&serde_json::json!({"script_search_mode": "exact"})).unwrap(),
+            SearchMode::Exact
+        );
+        assert_eq!(
+            search_mode(&serde_json::json!({"script_search_mode": "partial"})).unwrap(),
+            SearchMode::Partial
+        );
+        assert_eq!(
+            search_mode(&serde_json::json!({"script_search_mode": "bogus"}))
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidParams
+        );
+        assert_eq!(
+            search_mode(&serde_json::json!({"script_search_mode": 42}))
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidParams
         );
     }
 }

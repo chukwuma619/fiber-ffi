@@ -47,6 +47,8 @@ static const char *status_name(FiberFfiStatus status) {
     return "PANIC";
   case FIBER_FFI_STATUS_NOT_READY:
     return "NOT_READY";
+  case FIBER_FFI_STATUS_RPC_FAILED:
+    return "RPC_FAILED";
   default:
     return "UNKNOWN";
   }
