@@ -477,3 +477,24 @@ fn custom_storage_keys_do_not_collide_with_light_client_key_prefixes() {
     assert!(!prefixes.contains(&REQUIRED_SCRIPTS_MARKER_KEY[0]));
     assert!(!prefixes.contains(&SCRIPT_COVERAGE_KEY_PREFIX[0]));
 }
+
+#[test]
+fn audit_logging_helpers_hash_deterministically_and_sanitize_urls() {
+    use super::{liveness::sanitize_endpoint, params_hash_hex};
+
+    assert_eq!(params_hash_hex(b"[\"0x0\"]"), params_hash_hex(b"[\"0x0\"]"));
+    assert_ne!(params_hash_hex(b"[\"0x0\"]"), params_hash_hex(b"[\"0x1\"]"));
+
+    assert_eq!(
+        sanitize_endpoint("https://user:secret@rpc.example.com:8443/ckb?token=abc#frag"),
+        "https://rpc.example.com:8443/ckb"
+    );
+    assert_eq!(
+        sanitize_endpoint("https://testnet.ckbapp.dev/"),
+        "https://testnet.ckbapp.dev/"
+    );
+    assert_eq!(
+        sanitize_endpoint("http://127.0.0.1:8114"),
+        "http://127.0.0.1:8114"
+    );
+}

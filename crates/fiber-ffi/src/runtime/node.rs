@@ -335,6 +335,19 @@ async fn start_node_with_ckb(
     genesis_block: ckb_types::core::BlockView,
     callback: Option<EventCallback>,
 ) -> std::result::Result<RunningNode, String> {
+    super::watchtower::validate_watchtower_config(&fiber_config)?;
+    let mut watchtower_forwarder = fiber_config
+        .standalone_watchtower_rpc_url
+        .as_deref()
+        .map(|url| {
+            super::watchtower::WatchtowerForwarder::new_http(
+                url,
+                fiber_config.standalone_watchtower_token.as_deref(),
+                fiber_config.base_dir(),
+            )
+        })
+        .transpose()?;
+
     let store = fnn::store::open_store_with_migration(
         fiber_config.store_path(),
         fiber_config.store_sync_writes(),
@@ -507,12 +520,44 @@ async fn start_node_with_ckb(
         None => None,
     };
 
+    let event_loop_token = root_token.clone();
     root_tracker.spawn(async move {
-        while let Some(event) = event_receiver.recv().await {
-            emit_event(callback.as_ref(), &event);
-            #[cfg(feature = "watchtower")]
-            if let Some(watchtower_actor) = watchtower_actor.as_ref() {
-                forward_event_to_actor(event, watchtower_actor);
+        if let Some(forwarder) = watchtower_forwarder.as_mut() {
+            if forwarder.has_pending() {
+                forwarder.flush().await;
+            }
+        }
+        let mut retry_interval =
+            tokio::time::interval(super::watchtower::WATCHTOWER_RETRY_INTERVAL);
+        retry_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        retry_interval.tick().await;
+
+        loop {
+            let has_pending = watchtower_forwarder
+                .as_ref()
+                .is_some_and(super::watchtower::WatchtowerForwarder::has_pending);
+            tokio::select! {
+                maybe_event = event_receiver.recv() => {
+                    let Some(event) = maybe_event else {
+                        break;
+                    };
+                    emit_event(callback.as_ref(), &event);
+                    if let Some(forwarder) = watchtower_forwarder.as_mut() {
+                        forwarder.handle_event(&event).await;
+                    }
+                    #[cfg(feature = "watchtower")]
+                    if let Some(watchtower_actor) = watchtower_actor.as_ref() {
+                        forward_event_to_actor(event, watchtower_actor);
+                    }
+                }
+                _ = retry_interval.tick(), if has_pending => {
+                    if let Some(forwarder) = watchtower_forwarder.as_mut() {
+                        forwarder.flush().await;
+                    }
+                }
+                _ = event_loop_token.cancelled() => {
+                    break;
+                }
             }
         }
         trace!("fiber ffi event loop stopped");

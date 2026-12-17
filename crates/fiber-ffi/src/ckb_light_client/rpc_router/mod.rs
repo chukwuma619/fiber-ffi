@@ -10,7 +10,7 @@ mod tests;
 use std::{
     collections::{HashMap, HashSet},
     sync::{Arc, Mutex},
-    time::Instant,
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
 use ckb_chain_spec::consensus::Consensus;
@@ -22,7 +22,7 @@ use ckb_light_client_lib::{
 use ckb_types::{packed, prelude::Unpack, H256};
 use jsonrpc_core::{Error, Params, Result};
 use serde_json::Value;
-use tracing::debug;
+use tracing::{debug, info};
 
 use self::{
     convert::{indexed_tip_number, not_ready, required_script_target_tip, to_value, unsupported},
@@ -203,6 +203,8 @@ impl RpcRouter {
 
     pub(crate) fn handle(&self, method: &'static str, params: Params) -> Result<Value> {
         let started = Instant::now();
+        let timestamp_ms = unix_timestamp_ms();
+        let params_hash = params_hash_hex(&serde_json::to_vec(&params).unwrap_or_default());
         let route = route_method(method);
         let result = match route {
             Route::Local => self.handle_local(method, params),
@@ -210,10 +212,24 @@ impl RpcRouter {
                 "{method} is not supported by the embedded CKB RPC gateway"
             ))),
         };
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        let status = if result.is_ok() { "ok" } else { "error" };
+        let error_code = result.as_ref().err().map(|err| err.code.code());
+        info!(
+            target: "fiber_ffi::ckb_rpc_audit",
+            source = "light_client",
+            method,
+            params_hash = %params_hash,
+            timestamp_ms,
+            elapsed_ms,
+            status,
+            error_code,
+            "embedded CKB RPC handled"
+        );
         debug!(
             method,
             ?route,
-            elapsed_ms = started.elapsed().as_millis(),
+            elapsed_ms,
             success = result.is_ok(),
             "handled embedded CKB RPC request"
         );
@@ -241,6 +257,17 @@ impl RpcRouter {
             _ => Err(Error::method_not_found()),
         }
     }
+}
+
+pub(super) fn unix_timestamp_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+pub(super) fn params_hash_hex(serialized: &[u8]) -> String {
+    hex::encode(ckb_hash::blake2b_256(serialized))
 }
 
 fn route_method(method: &str) -> Route {
