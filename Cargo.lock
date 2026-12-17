@@ -2326,7 +2326,7 @@ checksum = "28dea519a9695b9977216879a3ebfddf92f1c08c05d984f8996aecd6ecdc811d"
 
 [[package]]
 name = "fiber-ffi"
-version = "0.9.0"
+version = "0.0.2"
 dependencies = [
  "ckb-app-config",
  "ckb-async-runtime",
@@ -2346,8 +2346,10 @@ dependencies = [
  "http 1.6.0",
  "jsonrpc-core",
  "jsonrpc-http-server",
+ "jsonrpsee",
  "openssl",
  "ractor",
+ "rustls",
  "secp256k1 0.30.0",
  "serde",
  "serde_json",
@@ -2357,6 +2359,7 @@ dependencies = [
  "tokio-util 0.7.19",
  "tracing",
  "tracing-subscriber",
+ "webpki-roots",
 ]
 
 [[package]]
@@ -7478,6 +7481,15 @@ name = "webpki-root-certs"
 version = "1.0.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "293198dcebfb821155b5092ab94b5a82ff180eddd7241df3bd6e66a4ffd1a585"
+dependencies = [
+ "rustls-pki-types",
+]
+
+[[package]]
+name = "webpki-roots"
+version = "1.0.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7265c9301c16a8711c992c2d8da90ee77ef54b1ed51482d6dfeb00dc756b1297"
 dependencies = [
  "rustls-pki-types",
 ]

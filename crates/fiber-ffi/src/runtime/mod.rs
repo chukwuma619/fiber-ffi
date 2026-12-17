@@ -5,6 +5,7 @@ pub(crate) mod node;
 #[cfg(feature = "disable-ckb-rpc")]
 pub(crate) mod prepare;
 pub(crate) mod wallet;
+pub(crate) mod watchtower;
 
 use std::{
     fs::OpenOptions,

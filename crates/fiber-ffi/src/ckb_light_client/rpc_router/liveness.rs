@@ -22,13 +22,14 @@ use ckb_types::{
     H256,
 };
 use jsonrpc_core::Result;
-use tracing::debug;
+use tracing::{debug, info};
 
 use super::super::config::REMOTE_DATA_TIMEOUT;
 use super::{
     convert::{internal_error, not_ready, same_script_type, transaction_failed_to_resolve},
+    params_hash_hex,
     scripts::output_matches_registered_scripts,
-    IndexedScriptType, RpcRouter, SCRIPT_COVERAGE_KEY_PREFIX,
+    unix_timestamp_ms, IndexedScriptType, RpcRouter, SCRIPT_COVERAGE_KEY_PREFIX,
 };
 
 #[derive(Clone)]
@@ -59,9 +60,42 @@ impl PeerFundingLivenessRpc {
     ) -> std::result::Result<bool, String> {
         self.verify_chain(deadline)?;
         let client = self.client(deadline)?;
-        let response = client
-            .get_live_cell(out_point.clone().into(), false)
-            .map_err(|_| "peer funding liveness RPC get_live_cell failed".to_string())?;
+        let rpc_out_point: ckb_jsonrpc_types::OutPoint = out_point.clone().into();
+        let params_hash = params_hash_hex(
+            &serde_json::to_vec(&serde_json::json!([rpc_out_point, false])).unwrap_or_default(),
+        );
+        let timestamp_ms = unix_timestamp_ms();
+        let started = Instant::now();
+        let response = match client.get_live_cell(rpc_out_point, false) {
+            Ok(response) => {
+                info!(
+                    target: "fiber_ffi::ckb_rpc_audit",
+                    source = "external_liveness_rpc",
+                    endpoint = %sanitize_endpoint(&self.url),
+                    method = "get_live_cell",
+                    params_hash = %params_hash,
+                    timestamp_ms,
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    status = %response.status,
+                    "outbound CKB RPC call"
+                );
+                response
+            }
+            Err(_) => {
+                info!(
+                    target: "fiber_ffi::ckb_rpc_audit",
+                    source = "external_liveness_rpc",
+                    endpoint = %sanitize_endpoint(&self.url),
+                    method = "get_live_cell",
+                    params_hash = %params_hash,
+                    timestamp_ms,
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    status = "error",
+                    "outbound CKB RPC call"
+                );
+                return Err("peer funding liveness RPC get_live_cell failed".to_string());
+            }
+        };
         let is_live = interpret_external_liveness_status(&response.status)?;
         debug!(
             ?out_point,
@@ -76,12 +110,53 @@ impl PeerFundingLivenessRpc {
             return Ok(());
         }
         let client = self.client(deadline)?;
-        let observed = client
-            .get_block_hash(BlockNumber::from(0u64))
-            .map_err(|_| "peer funding liveness RPC genesis query failed".to_string())?
-            .ok_or_else(|| {
-                "peer funding liveness RPC returned no genesis block hash".to_string()
-            })?;
+        let params_hash = params_hash_hex(b"[\"0x0\"]");
+        let timestamp_ms = unix_timestamp_ms();
+        let started = Instant::now();
+        let observed = match client.get_block_hash(BlockNumber::from(0u64)) {
+            Ok(Some(hash)) => {
+                info!(
+                    target: "fiber_ffi::ckb_rpc_audit",
+                    source = "external_liveness_rpc",
+                    endpoint = %sanitize_endpoint(&self.url),
+                    method = "get_block_hash",
+                    params_hash = %params_hash,
+                    timestamp_ms,
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    status = "ok",
+                    "outbound CKB RPC call"
+                );
+                hash
+            }
+            Ok(None) => {
+                info!(
+                    target: "fiber_ffi::ckb_rpc_audit",
+                    source = "external_liveness_rpc",
+                    endpoint = %sanitize_endpoint(&self.url),
+                    method = "get_block_hash",
+                    params_hash = %params_hash,
+                    timestamp_ms,
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    status = "empty",
+                    "outbound CKB RPC call"
+                );
+                return Err("peer funding liveness RPC returned no genesis block hash".to_string());
+            }
+            Err(_) => {
+                info!(
+                    target: "fiber_ffi::ckb_rpc_audit",
+                    source = "external_liveness_rpc",
+                    endpoint = %sanitize_endpoint(&self.url),
+                    method = "get_block_hash",
+                    params_hash = %params_hash,
+                    timestamp_ms,
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    status = "error",
+                    "outbound CKB RPC call"
+                );
+                return Err("peer funding liveness RPC genesis query failed".to_string());
+            }
+        };
         if observed != self.expected_genesis_hash {
             return Err(format!(
                 "peer funding liveness RPC is on the wrong chain: expected genesis {:#x}, got {observed:#x}",
@@ -108,6 +183,26 @@ impl PeerFundingLivenessRpc {
         CkbRpcClient::new_with_timeout(&self.url, timeout)
             .map_err(|_| "failed to initialize peer funding liveness RPC".to_string())
     }
+}
+
+pub(super) fn sanitize_endpoint(url: &str) -> String {
+    let trimmed = url.trim();
+    let without_fragment = trimmed.split('#').next().unwrap_or(trimmed);
+    let without_query = without_fragment
+        .split('?')
+        .next()
+        .unwrap_or(without_fragment);
+    let Some((scheme, rest)) = without_query.split_once("://") else {
+        return "(invalid-url)".to_string();
+    };
+    let (authority, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    let host_port = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    format!("{scheme}://{host_port}{path}")
 }
 
 pub(super) fn interpret_external_liveness_status(
