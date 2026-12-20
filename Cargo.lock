@@ -2326,7 +2326,7 @@ checksum = "28dea519a9695b9977216879a3ebfddf92f1c08c05d984f8996aecd6ecdc811d"
 
 [[package]]
 name = "fiber-ffi"
-version = "0.0.4"
+version = "0.0.5"
 dependencies = [
  "ckb-app-config",
  "ckb-async-runtime",
@@ -2365,7 +2365,7 @@ dependencies = [
 [[package]]
 name = "fiber-json-types"
 version = "0.11.0-rc3"
-source = "git+https://github.com/chukwuma619/fiber.git?rev=7fb6b0a531dc0e1bacb6375d281734724b699d7d#7fb6b0a531dc0e1bacb6375d281734724b699d7d"
+source = "git+https://github.com/chukwuma619/fiber.git?rev=8140985aee7ec240b14c2aaa65808913b09c434f#8140985aee7ec240b14c2aaa65808913b09c434f"
 dependencies = [
  "ckb-jsonrpc-types",
  "ckb-types",
@@ -2395,7 +2395,7 @@ dependencies = [
 [[package]]
 name = "fiber-store"
 version = "0.11.0-rc3"
-source = "git+https://github.com/chukwuma619/fiber.git?rev=7fb6b0a531dc0e1bacb6375d281734724b699d7d#7fb6b0a531dc0e1bacb6375d281734724b699d7d"
+source = "git+https://github.com/chukwuma619/fiber.git?rev=8140985aee7ec240b14c2aaa65808913b09c434f#8140985aee7ec240b14c2aaa65808913b09c434f"
 dependencies = [
  "anyhow",
  "bincode 1.3.3",
@@ -2453,7 +2453,7 @@ dependencies = [
 [[package]]
 name = "fiber-types"
 version = "0.11.0-rc3"
-source = "git+https://github.com/chukwuma619/fiber.git?rev=7fb6b0a531dc0e1bacb6375d281734724b699d7d#7fb6b0a531dc0e1bacb6375d281734724b699d7d"
+source = "git+https://github.com/chukwuma619/fiber.git?rev=8140985aee7ec240b14c2aaa65808913b09c434f#8140985aee7ec240b14c2aaa65808913b09c434f"
 dependencies = [
  "anyhow",
  "arcode",
@@ -2490,7 +2490,7 @@ dependencies = [
 [[package]]
 name = "fiber-wasm-db-common"
 version = "0.1.0"
-source = "git+https://github.com/chukwuma619/fiber.git?rev=7fb6b0a531dc0e1bacb6375d281734724b699d7d#7fb6b0a531dc0e1bacb6375d281734724b699d7d"
+source = "git+https://github.com/chukwuma619/fiber.git?rev=8140985aee7ec240b14c2aaa65808913b09c434f#8140985aee7ec240b14c2aaa65808913b09c434f"
 dependencies = [
  "anyhow",
  "bincode 2.0.1",
@@ -2524,7 +2524,7 @@ dependencies = [
 [[package]]
 name = "fnn"
 version = "0.11.0-rc3"
-source = "git+https://github.com/chukwuma619/fiber.git?rev=7fb6b0a531dc0e1bacb6375d281734724b699d7d#7fb6b0a531dc0e1bacb6375d281734724b699d7d"
+source = "git+https://github.com/chukwuma619/fiber.git?rev=8140985aee7ec240b14c2aaa65808913b09c434f#8140985aee7ec240b14c2aaa65808913b09c434f"
 dependencies = [
  "aes-gcm",
  "anyhow",
