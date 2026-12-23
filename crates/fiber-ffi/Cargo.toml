@@ -63,7 +63,7 @@ ckb-sdk = "5"
 ckb-stop-handler = { version = "=1.1.1", optional = true }
 ckb-types = "=1.1.4"
 # Temporarily pinned to the JIT-enabled Fiber fork until those APIs are upstreamed to nervosnetwork/fiber.
-fnn = { git = "https://github.com/chukwuma619/fiber.git", rev = "2c89f9af92b1ff4ef8235dbb994f830ba5df36f3", default-features = false }
+fnn = { git = "https://github.com/chukwuma619/fiber.git", rev = "f07558450a162847d7e7ff547ccfb004216b7354", default-features = false }
 hex = "0.4"
 http = "1"
 clap-serde-derive = "0.2.1"
