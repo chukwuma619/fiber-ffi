@@ -88,6 +88,9 @@ pub(crate) fn parse_config_from_path(
         .fiber
         .map(FiberConfig::from)
         .ok_or_else(|| "fiber config must be set".to_string())?;
+    fiber_config
+        .validate()
+        .map_err(|err| format!("invalid fiber config in {}: {err}", config_path.display()))?;
     #[cfg(feature = "disable-ckb-rpc")]
     let fiber_chain = fiber_config.chain.clone();
     let (fiber, disabled_fiber) = if services.contains(&FfiService::Fiber) {
@@ -304,5 +307,75 @@ services:
         for module in ["channel", "graph", "payment", "info", "invoice", "peer"] {
             assert!(rpc.is_module_enabled(module), "missing RPC module {module}");
         }
+    }
+
+    #[test]
+    fn parses_structured_fiber_jit_receiver_config() {
+        let data_dir =
+            std::env::temp_dir().join(format!("fiber-ffi-jit-config-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data_dir);
+        std::fs::create_dir_all(&data_dir).expect("temp test dir must be created");
+        let config_path = data_dir.join("config.yml");
+        std::fs::write(
+            &config_path,
+            r#"fiber:
+  listening_addr: "/ip4/0.0.0.0/tcp/8228"
+  chain: testnet
+  jit:
+    lsp_pubkey: "0323292c86026e71a3a70d2b1ca5a43dee8f1d6bc3deb990c78799eafa2f71fe1e"
+    max_amount: 90000000000
+    max_open_fee: 1000000000
+ckb:
+  rpc_url: "http://127.0.0.1:1"
+services:
+  - fiber
+  - ckb
+"#,
+        )
+        .expect("temp config fixture must be written");
+        let parsed = parse_config_from_path(
+            config_path.to_str().expect("temp config path is UTF-8"),
+            Some(data_dir.to_string_lossy().into_owned()),
+        )
+        .expect("structured fiber.jit config must parse and validate");
+        let _ = std::fs::remove_dir_all(&data_dir);
+
+        let fiber = parsed.fiber.fiber.expect("fiber config must be enabled");
+        assert!(fiber.jit_lsp_pubkey().is_some());
+        assert_eq!(fiber.jit_max_amount(), Some(90_000_000_000));
+        assert_eq!(fiber.jit_max_open_fee(), Some(1_000_000_000));
+    }
+
+    #[test]
+    fn rejects_invalid_fiber_jit_pubkey_on_parse() {
+        let data_dir =
+            std::env::temp_dir().join(format!("fiber-ffi-jit-invalid-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data_dir);
+        std::fs::create_dir_all(&data_dir).expect("temp test dir must be created");
+        let config_path = data_dir.join("config.yml");
+        std::fs::write(
+            &config_path,
+            r#"fiber:
+  listening_addr: "/ip4/0.0.0.0/tcp/8228"
+  chain: testnet
+  jit:
+    lsp_pubkey: "not-a-pubkey"
+ckb:
+  rpc_url: "http://127.0.0.1:1"
+services:
+  - fiber
+  - ckb
+"#,
+        )
+        .expect("temp config fixture must be written");
+        let err = match parse_config_from_path(
+            config_path.to_str().expect("temp config path is UTF-8"),
+            Some(data_dir.to_string_lossy().into_owned()),
+        ) {
+            Ok(_) => panic!("invalid jit.lsp_pubkey must fail validation"),
+            Err(err) => err,
+        };
+        let _ = std::fs::remove_dir_all(&data_dir);
+        assert!(err.contains("invalid fiber.jit.lsp_pubkey"), "{err}");
     }
 }
