@@ -111,7 +111,7 @@ The library is linked with 16 KB ELF LOAD segment alignment (`-Wl,-z,max-page-si
 
 `build.rs` enforces that `disable-ckb-rpc` has at least one Light Client storage backend enabled, and rejects enabling RocksDB and SQLite Light Client backends at the same time.
 
-> **Upstream Fiber Dependency Note**: `crates/fiber-ffi/Cargo.toml` temporarily pins `fnn` to a JIT-enabled fork commit (`90c69684`, branch `feat/jit-channel`) until those APIs are upstreamed to `nervosnetwork/fiber`.
+> **Upstream Fiber Dependency Note**: `crates/fiber-ffi/Cargo.toml` temporarily pins `fnn` to a JIT-enabled fork commit (`fce76d97`, branch `feat/jit-channel`) until those APIs are upstreamed to `nervosnetwork/fiber`.
 
 ## Documentation
 
